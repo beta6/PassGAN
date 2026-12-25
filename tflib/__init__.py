@@ -1,114 +1,92 @@
-import numpy as np
-import tensorflow as tf
+"""Lightweight TensorFlow v1-compatible parameter registry and helpers."""
 
-import locale
+from __future__ import annotations
 
-locale.setlocale(locale.LC_ALL, '')
+from typing import Any, Mapping, MutableMapping
 
-_params = {}
-_param_aliases = {}
-def param(name, *args, **kwargs):
+_params: MutableMapping[str, Any] = {}
+_param_aliases: MutableMapping[Any, Any] = {}
+
+
+def _get_tf():
+    import tensorflow.compat.v1 as tf
+
+    return tf
+
+
+def param(name: str, *args: Any, **kwargs: Any) -> Any:
+    """Create or retrieve a named TensorFlow variable with optional aliasing.
+
+    This preserves variable names expected by legacy PassGAN checkpoints
+    (e.g., ``Generator.Input.W``, ``Discriminator.1.1.Filters``).
     """
-    A wrapper for `tf.Variable` which enables parameter sharing in models.
-    
-    Creates and returns theano shared variables similarly to `tf.Variable`, 
-    except if you try to create a param with the same name as a 
-    previously-created one, `param(...)` will just return the old one instead of 
-    making a new one.
-
-    This constructor also adds a `param` attribute to the shared variables it 
-    creates, so that you can easily search a graph for all params.
-    """
+    if not isinstance(name, str) or not name:
+        raise ValueError("Parameter name must be a non-empty string.")
 
     if name not in _params:
-        kwargs['name'] = name
-        param = tf.Variable(*args, **kwargs)
-        param.param = True
-        _params[name] = param
+        tf = _get_tf()
+        kwargs = dict(kwargs)
+        kwargs["name"] = name
+        variable = tf.Variable(*args, **kwargs)
+        variable.param = True
+        _params[name] = variable
+
     result = _params[name]
-    i = 0
-    while result in _param_aliases:
-        # print 'following alias {}: {} to {}'.format(i, result, _param_aliases[result])
-        i += 1
+    visited: set[int] = set()
+    while True:
+        try:
+            key_in_aliases = result in _param_aliases
+        except TypeError:
+            # TensorFlow v1 Variables are hashable; non-hashable stubs cannot be aliased.
+            break
+        if not key_in_aliases:
+            break
+        obj_id = id(result)
+        if obj_id in visited:
+            raise ValueError(f"Circular parameter alias detected for parameter {name!r}.")
+        visited.add(obj_id)
         result = _param_aliases[result]
     return result
 
-def params_with_name(name):
-    return [p for n,p in _params.items() if name in n]
 
-def delete_all_params():
+def params_with_name(name: str) -> list[Any]:
+    """Return all registered parameters whose name contains ``name``."""
+    if not isinstance(name, str):
+        raise TypeError("name must be a string.")
+    return [p for n, p in _params.items() if name in n]
+
+
+def delete_all_params() -> None:
+    """Clear all registered parameters from the global registry."""
     _params.clear()
 
-def alias_params(replace_dict):
-    for old,new in replace_dict.items():
-        # print "aliasing {} to {}".format(old,new)
+
+def alias_params(replace_dict: Mapping[Any, Any]) -> None:
+    """Register parameter aliases mapping old parameter objects to new ones."""
+    for old, new in replace_dict.items():
+        if old is new:
+            raise ValueError("Cannot alias a parameter to itself.")
         _param_aliases[old] = new
 
-def delete_param_aliases():
+
+def delete_param_aliases() -> None:
+    """Clear all registered parameter aliases."""
     _param_aliases.clear()
 
-# def search(node, critereon):
-#     """
-#     Traverse the Theano graph starting at `node` and return a list of all nodes
-#     which match the `critereon` function. When optimizing a cost function, you 
-#     can use this to get a list of all of the trainable params in the graph, like
-#     so:
 
-#     `lib.search(cost, lambda x: hasattr(x, "param"))`
-#     """
-
-#     def _search(node, critereon, visited):
-#         if node in visited:
-#             return []
-#         visited.add(node)
-
-#         results = []
-#         if isinstance(node, T.Apply):
-#             for inp in node.inputs:
-#                 results += _search(inp, critereon, visited)
-#         else: # Variable node
-#             if critereon(node):
-#                 results.append(node)
-#             if node.owner is not None:
-#                 results += _search(node.owner, critereon, visited)
-#         return results
-
-#     return _search(node, critereon, set())
-
-# def print_params_info(params):
-#     """Print information about the parameters in the given param set."""
-
-#     params = sorted(params, key=lambda p: p.name)
-#     values = [p.get_value(borrow=True) for p in params]
-#     shapes = [p.shape for p in values]
-#     print "Params for cost:"
-#     for param, value, shape in zip(params, values, shapes):
-#         print "\t{0} ({1})".format(
-#             param.name,
-#             ",".join([str(x) for x in shape])
-#         )
-
-#     total_param_count = 0
-#     for shape in shapes:
-#         param_count = 1
-#         for dim in shape:
-#             param_count *= dim
-#         total_param_count += param_count
-#     print "Total parameter count: {0}".format(
-#         locale.format("%d", total_param_count, grouping=True)
-#     )
-
-def print_model_settings(locals_):
+def print_model_settings(locals_: Mapping[str, Any]) -> None:
+    """Print uppercase scalar settings from a local variable mapping."""
     print("Uppercase local vars:")
-    all_vars = [(k,v) for (k,v) in locals_.items() if (k.isupper() and k!='T' and k!='SETTINGS' and k!='ALL_SETTINGS')]
-    all_vars = sorted(all_vars, key=lambda x: x[0])
+    excluded = {"T", "SETTINGS", "ALL_SETTINGS"}
+    all_vars = sorted(
+        (k, v) for k, v in locals_.items() if k.isupper() and k not in excluded
+    )
     for var_name, var_value in all_vars:
-        print("\t{}: {}".format(var_name, var_value))
+        print(f"\t{var_name}: {var_value}")
 
 
-def print_model_settings_dict(settings):
+def print_model_settings_dict(settings: Mapping[str, Any]) -> None:
+    """Print settings from a dictionary in sorted key order."""
     print("Settings dict:")
-    all_vars = [(k,v) for (k,v) in settings.items()]
-    all_vars = sorted(all_vars, key=lambda x: x[0])
-    for var_name, var_value in all_vars:
-        print("\t{}: {}".format(var_name, var_value))
+    for var_name, var_value in sorted(settings.items()):
+        print(f"\t{var_name}: {var_value}")
