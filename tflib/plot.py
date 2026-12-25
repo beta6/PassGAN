@@ -1,49 +1,111 @@
-import os, math
-import numpy as np
+"""Metric logging and optional plotting utilities for PassGAN training."""
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
+from __future__ import annotations
 
 import collections
-import time
+import os
 import pickle
+import tempfile
+import warnings
+from typing import Dict
 
-_since_beginning = collections.defaultdict(lambda: {})
-_since_last_flush = collections.defaultdict(lambda: {})
+import numpy as np
 
+_since_beginning: Dict[str, Dict[int, float]] = collections.defaultdict(dict)
+_since_last_flush: Dict[str, Dict[int, float]] = collections.defaultdict(dict)
 _iter = [0]
 
-output_dir = '.'
+output_dir = "."
+_matplotlib_warned = False
 
-def tick():
-	global _iter
 
-	_iter[0] += 1
+def reset(new_output_dir: str = ".") -> None:
+    """Reset logged metrics and iteration counter (useful for tests or new runs)."""
+    global output_dir
+    _since_beginning.clear()
+    _since_last_flush.clear()
+    _iter[0] = 0
+    output_dir = new_output_dir
 
-def plot(name, value):
-	global _since_last_flush
 
-	_since_last_flush[name][_iter[0]] = value
+def tick() -> None:
+    """Advance the global training iteration counter by one."""
+    _iter[0] += 1
 
-def flush():
-	prints = []
 
-	for name, vals in _since_last_flush.items():
-		prints.append("{}\t{}".format(name, np.mean(list(vals.values()))))
-		_since_beginning[name].update(vals)
+def plot(name: str, value: float) -> None:
+    """Record a scalar metric value for the current iteration."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("Metric name must be a non-empty string.")
+    _since_last_flush[name][_iter[0]] = float(value)
 
-		x_vals = np.sort(list(_since_beginning[name].keys()))
-		y_vals = [_since_beginning[name][x] for x in x_vals]
 
-		plt.clf()
-		plt.plot(x_vals, y_vals)
-		plt.xlabel('iteration')
-		plt.ylabel(name)
-		plt.savefig(os.path.join(output_dir, name.replace(' ', '_')+'.jpg'))
+def _get_pyplot():
+    """Lazily import matplotlib pyplot with Agg backend, or return None if missing."""
+    global _matplotlib_warned
+    try:
+        import matplotlib
 
-	print("iter {}\t{}".format(_iter[0], "\t".join(prints)))
-	_since_last_flush.clear()
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
 
-	with open(os.path.join(output_dir, 'log.pkl'), 'wb') as f:
-		pickle.dump(dict(_since_beginning), f, pickle.HIGHEST_PROTOCOL)
+        return plt
+    except ImportError:
+        if not _matplotlib_warned:
+            warnings.warn(
+                "matplotlib is not installed; skipping plot image generation "
+                "(metrics will still be printed and saved to log.pkl).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            _matplotlib_warned = True
+        return None
+
+
+def _atomic_pickle_dump(data: dict, target_path: str) -> None:
+    """Write a pickle file atomically to avoid corruption on interruption."""
+    directory = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".log_", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            pickle.dump(data, f, pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def flush() -> None:
+    """Print averaged metrics since the last flush, save plots, and persist log.pkl."""
+    os.makedirs(output_dir, exist_ok=True)
+    plt = _get_pyplot() if _since_last_flush else None
+    prints = []
+
+    for name, vals in _since_last_flush.items():
+        if not vals:
+            continue
+        mean_val = float(np.mean(list(vals.values())))
+        prints.append(f"{name}\t{mean_val}")
+        _since_beginning[name].update(vals)
+
+        if plt is not None:
+            x_vals = np.sort(list(_since_beginning[name].keys()))
+            y_vals = [_since_beginning[name][int(x)] for x in x_vals]
+
+            fig, ax = plt.subplots()
+            try:
+                ax.plot(x_vals, y_vals)
+                ax.set_xlabel("iteration")
+                ax.set_ylabel(name)
+                safe_name = name.replace(" ", "_").replace(os.sep, "_")
+                fig.savefig(os.path.join(output_dir, f"{safe_name}.jpg"))
+            finally:
+                plt.close(fig)
+
+    print(f"iter {_iter[0]}\t" + "\t".join(prints))
+    _since_last_flush.clear()
+
+    serializable = {k: dict(v) for k, v in _since_beginning.items()}
+    _atomic_pickle_dump(serializable, os.path.join(output_dir, "log.pkl"))

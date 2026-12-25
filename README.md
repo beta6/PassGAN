@@ -1,103 +1,303 @@
- PassGAN
+# PassGAN
 
-This repository contains code for the [_PassGAN: A Deep Learning Approach for Password Guessing_](https://arxiv.org/abs/1709.00440) paper. 
+Implementation of [_PassGAN: A Deep Learning Approach for Password Guessing_](https://arxiv.org/abs/1709.00440), built on the WGAN-GP architecture from [_Improved Training of Wasserstein GANs_](https://arxiv.org/abs/1704.00028) and [improved_wgan_training](https://github.com/igul222/improved_wgan_training).
 
-The model from PassGAN is taken from [_Improved Training of Wasserstein GANs_](https://arxiv.org/abs/1704.00028) and it is assumed that the authors of PassGAN used the [improved_wgan_training](https://github.com/igul222/improved_wgan_training) tensorflow implementation in their work. For this reason, I have modified that reference implementation in this repository to make it easy to train (`train.py`) and sample (`sample.py`) from. This repo contributes:
+This repository includes three pretrained models:
 
-- A command-line interface
-- I have made several improvements to conserve enough free memory during the loading and filtering of wordlists. 
-- Additionally, I have implemented various fixes to ensure compatibility with recent TensorFlow versions. 
-- Furthermore, I have removed unused code from the original transfer learning implementation.
-- A pretrained PassGAN model trained on the RockYou dataset
-- A pretrained PassGAN model trained on the darkc0de+openwall+xato-net-10M dataset 11 chars
-- A pretrained PassGAN model trained on the crackstation-only-human dataset 10 chars
+- `pretrained`: Original RockYou model (10-character sequences, checkpoint `195000.ckpt`)
+- `commonu11`: `darkc0de + openwall + xato-net-10M` filtered/unique model (11-character sequences, checkpoint `checkpoint_195000.ckpt`)
+- `csho10`: `crackstation-only-human` model (10-character sequences, checkpoint `checkpoint_150000.ckpt`)
 
+## What Was Modernized and Improved
+
+- **Modern Python & Dependencies (`requirements.txt`)**: Replaced the obsolete Python 3.9 / TensorFlow 2.5.1 / NumPy 1.19.5 freeze with clean direct dependencies targeting **Python 3.11+** (tested on Python 3.13): `tensorflow>=2.20.0,<3.0.0`, `numpy>=2.1.0,<3.0.0`, and `matplotlib>=3.9.0,<4.0.0`.
+- **Legacy Checkpoint Compatibility**: Retains `tf.compat.v1` variable names and graph structure so all included pretrained checkpoints load without conversion.
+- **Python 3 & TensorFlow 2 Fixes**:
+  - Replaced removed `xrange` with `range` in `tflib/ops/conv1d.py`.
+  - Replaced removed `tf.pack` / `tf.unpack` with `tf.concat` in `tflib/ops/linear.py`.
+  - Replaced deprecated `reduction_indices` with `axis` and `tf.random_normal` / `tf.random_uniform` with `tf.random.normal` / `tf.random.uniform`.
+  - Updated `Conv1D` to transpose `NCW <-> NWC` around `tf.nn.conv1d(..., data_format="NWC")` and add biases via broadcasting, avoiding CPU `UnimplementedError` and the old `tf.squeeze()` bug when batch size or sequence length is `1`.
+  - Added fallback `encoding="latin1"` loading in `utils.load_charmaps()` so Python 2 pickles (such as `pretrained/charmap.pickle`) load cleanly on Python 3.
+  - Made `tensorflow` and `matplotlib` imports lazy so pure-Python utilities, CLI validation, and unit tests run without heavy dependencies.
+  - Removed the import-time `locale.setlocale(locale.LC_ALL, "")` side effect in `tflib/__init__.py`.
+- **Defensive Programming & Reliability**:
+  - Strict CLI argument validation across `sample.py`, `train.py`, and `data/clean.py` (positive counts/dimensions, finite hyperparameters, missing/mismatched checkpoint `.meta`/`.index` files, output directory vs file checks, identical input/output protection).
+  - Exact sample count generation in `sample.py` (no longer drops remainder when `--num-samples` is not divisible by `--batch-size`). Overwrite is now the default; pass `--append` to append.
+  - Streaming line-by-line dataset loading with context managers, CRLF stripping, configurable encoding/error handling, no hardcoded `data/tempshf.txt` write, and atomic pickle writes for character maps and `log.pkl`.
+  - Guarded against division-by-zero and empty-model edge cases in `utils.NgramLanguageModel`, NaN gradients in WGAN-GP (`+ 1e-12` inside `sqrt`), non-finite critic cost warnings, circular parameter aliases, and infinite loops when dataset size `< batch_size`.
+  - Moved `tf.train.Saver()` outside the training loop to avoid graph growth/memory leaks, added graceful `KeyboardInterrupt` log flushing, and saved a final checkpoint when training finishes.
+  - Rewritten `data/clean.py` with `argparse`, configurable `--max-length` and `--allow-spaces`, fast ASCII decoding, and kept/skipped statistics.
+- **Unit Tests**: Added `tests/test_passgan.py`, `tests/test_compute.py`, and `tests/test_distributed.py` covering core logic, defensive validation, real pretrained charmap loading, compute device planning/batch splitting, live localhost multi-worker LAN coordination (sampling & training), and conditional TensorFlow integration tests.
+- **Multi-Device & Multi-Computer LAN Acceleration (No Model Changes)**:
+  - `compute.py`: Modular hardware detection, RAM budget warnings, GPU memory growth/fraction control, CPU thread tuning, weighted batch splitting, and multi-tower TF v1 graph builders preserving exact `models.py` variable names for `--device auto|cpu|gpu|multi-cpu|multi-gpu|all`.
+  - `distributed.py`: Zero-pickle, length-prefixed binary tensor serialization (`pack_arrays` / `unpack_arrays` with dtype/shape/finiteness checks and optional zlib compression), optional constant-time Bearer token auth, fault-tolerant lease-based `ShardQueue` for LAN sampling, and exact weighted synchronous `GradientAggregator` for LAN training.
+  - `cluster.py`: CLI worker launcher connecting CPU, GPU, multi-GPU, multi-CPU, or CPU+GPU machines across a LAN to either a sampling or training coordinator.
 
 ## Getting Started
 
+### Requirements
+
+- Python **3.11+** (tested with Python 3.13)
+- Recommended: a virtual environment
+
+### Option 1: Virtual Environment (`venv`)
+
 ```bash
-# requires python3 CUDA **8+** to be pre-installed **works on latest versions of cuda & 2.5.1 tensorflow**
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### Generating password samples
-
-Use the pretrained model to generate 1,000,000 passwords, saving them to `gen_passwords.txt`.
-
-[This model is based on rockyou and is the original one that comes with paper and brannondorsey] (https://github.com/brannondorsey/PassGAN)  version
-```bash
-python sample.py \
-	--input-dir pretrained \
-	--checkpoint pretrained/checkpoints/195000.ckpt \
-	--output gen_passwords.txt \
-	--batch-size 1024 \
-	--num-samples 1000000
-```
-
-Use the commonu11 model to generate 10,000,000 passwords, saving them to `gen_passwords.txt`.
-[This model is based on darkc0de+openwall+xato-net-10M filtered and unique](https://github.com/danielmiessler/SecLists/tree/master/Passwords) 11 chars sequence
-```bash
-python sample.py \
-	--input-dir commonu11 \
-	--checkpoint commonu11/checkpoints/checkpoint_195000.ckpt \
-	--output gen_passwords.txt \
-	--seq-length 11 \
-	--batch-size 1024 \
-	--num-samples 10000000
-```
-
-Use the csho10 model to generate 100,000,000 passwords, saving them to `gen_passwords.txt`.
-[This model is trained on crackstation-only-human.txt dictionary](https://download.g0tmi1k.com/wordlists/large/crackstation-human-only.txt.gz) 10 chars sequence
-```bash
-python sample.py \
-	--input-dir csho10 \
-	--checkpoint csho10/checkpoints/checkpoint_150000.ckpt \
-	--output gen_passwords.txt \
-	--batch-size 1024 \
-	--num-samples 100000000
-```
-
-For enhanced cracking performance, you can combine the original wordlist with the generated one to create unique passwords. This is because the model tends to repeat some words in large generations and does not include words from the original list.
-
-The default value for --seq-length is 10. In the commonu11 case, the seq-length should always be set to 11, which corresponds to the training character length. If you train your own dataset with a longer length, you must adjust the seq-length to match the length used during training when using sample.py.
-
-
-### Training your own models
-
-Training a model on a large dataset (100MB+) can take several hours on a GTX 1080. (9+h)
+### Option 2: Conda (with CUDA/cuDNN)
 
 ```bash
-# download the rockyou training data
-# contains 80% of the full rockyou passwords (with repeats)
-# that are 10 characters or less
-curl -L -o data/train.txt https://github.com/brannondorsey/PassGAN/releases/download/data/rockyou-train.txt
-
-# train for 200000 iterations, saving checkpoints every 5000
-# uses the default hyperparameters from the paper
-python train.py --output-dir output --training-data data/train.txt
+conda create --name tf python=3.11
+conda activate tf
+conda install -c conda-forge cudatoolkit=11.2 cudnn=8.1.0
+pip install --upgrade pip
+pip install -r requirements.txt
 ```
 
-You are encouraged to train using your own password leaks and datasets. Some great places to find those include:
+> **Note:** `cudatoolkit=11.2` and `cudnn=8.1.0` target older TensorFlow CUDA 11 builds (e.g. TF 2.10/2.11). TensorFlow `>=2.20.0` in `requirements.txt` bundles or uses newer CUDA 12 libraries (via `pip install "tensorflow[and-cuda]"` on Linux); adjust your CUDA/cuDNN versions if TensorFlow does not detect your GPU.
 
-[BitTorrent Rocktastic:](https://labs.nettitude.com/torrents/Rocktastic12a.rar.torrent)
-**13 GB and 1,133,849,621 words**
+For CPU-only environments, you may install `tensorflow-cpu>=2.20.0,<3.0.0` instead of `tensorflow`.
 
-Make sure you filter by length of password to save some memory
+> **Note:** Checkpoints and `charmap.pickle` / `inv_charmap.pickle` use Python `pickle`. Only load model artifacts from trusted sources.
 
-## The basic attack plan to cracking hashes would be as follows:
+## Usage
 
-- Make custom personalized wordlist and make custom straight attack
-- Apply rules to previous wordlist
-- Straight attack on common passwords (wordlists from leaks)
-- Apply rules to previous wordlist
-- Here comes PassGAN mixed with original wordlist and unified. You can replace previous step with this one too
-- You can continue generating PassGAN lists with straight attack 
-- -or- you can continue to bruteforce -or- apply masks with combinations not already checked
+### Generating Password Samples (`sample.py`)
+
+By default, `sample.py` overwrites `--output` and writes the **exact** number of requested passwords (`--num-samples`). Pass `--append` to append to an existing file, and `--seed` for reproducible output.
+
+#### 1. RockYou (`pretrained`, 10 chars)
+
+```bash
+python3 sample.py \
+    --input-dir pretrained \
+    --checkpoint pretrained/checkpoints/195000.ckpt \
+    --output gen_passwords.txt \
+    --batch-size 1024 \
+    --num-samples 1000000
+```
+
+#### 2. `commonu11` (11 chars)
+
+`--seq-length` must match the training sequence length (`11` for `commonu11`):
+
+```bash
+python3 sample.py \
+    --input-dir commonu11 \
+    --checkpoint commonu11/checkpoints/checkpoint_195000.ckpt \
+    --output gen_passwords.txt \
+    --seq-length 11 \
+    --batch-size 1024 \
+    --num-samples 10000000
+```
+
+#### 3. `csho10` (10 chars)
+
+```bash
+python3 sample.py \
+    --input-dir csho10 \
+    --checkpoint csho10/checkpoints/checkpoint_150000.ckpt \
+    --output gen_passwords.txt \
+    --batch-size 1024 \
+    --num-samples 100000000
+```
+
+#### Additional `sample.py` options
+
+- `--append`: Append to `--output` instead of overwriting it.
+- `--flush-every N`: Flush buffered passwords to disk every `N` batches (default: `1000`).
+- `--seed N`: Set NumPy and TensorFlow random seeds for reproducible sampling.
+
+> For improved cracking coverage, merge and deduplicate generated lists with the original wordlist.
+
+### Cleaning Wordlists (`data/clean.py`)
+
+Filter a raw wordlist to printable ASCII lines within a maximum length before training:
+
+```bash
+python3 data/clean.py raw_wordlist.txt data/train.txt --max-length 10
+```
+
+Pass `--allow-spaces` to retain passwords containing ASCII spaces.
+
+### Training Your Own Model (`train.py`)
+
+Training on a large dataset (100 MB+) typically takes several hours on a modern GPU.
+
+```bash
+# Download the RockYou training split (80%, <= 10 chars)
+curl -L -o data/train.txt \
+    https://github.com/brannondorsey/PassGAN/releases/download/data/rockyou-train.txt
+
+# Train for 200,000 iterations, saving checkpoints every 5,000
+python3 train.py \
+    --output-dir output \
+    --training-data data/train.txt
+```
+
+#### Useful `train.py` options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--training-data`, `-i` | `data/train.txt` | Input wordlist (one password per line) |
+| `--output-dir`, `-o` | *(required)* | Output directory for checkpoints, samples, maps, and logs |
+| `--save-every`, `-s` | `5000` | Save checkpoint every N iterations (plus final checkpoint) |
+| `--iters`, `-n` | `200000` | Total training iterations |
+| `--batch-size`, `-b` | `64` | Training batch size (must be `<=` dataset size) |
+| `--seq-length`, `-l` | `10` | Maximum password length |
+| `--layer-dim`, `-d` | `128` | Hidden layer dimension for generator and critic |
+| `--critic-iters`, `-c` | `10` | Critic updates per generator update |
+| `--lambda`, `-p` | `10.0` | WGAN-GP gradient penalty coefficient (float `>= 0`) |
+| `--learning-rate` | `1e-4` | Adam optimizer learning rate |
+| `--max-vocab-size` | `2048` | Maximum character vocabulary size (including `unk`) |
+| `--encoding` | `utf-8` | Text encoding for reading `--training-data` |
+| `--seed` | `None` | Optional random seed for reproducibility |
+
+If you train with a custom `--seq-length` or `--layer-dim`, pass the same values to `sample.py`.
+
+## Multi-GPU, Multi-CPU, All Power (CPU+GPU), and LAN Cluster
+
+All acceleration modes keep `models.py` and checkpoint variable names unchanged.
+
+### Compute Device Flags (`sample.py`, `train.py`, `cluster.py`)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--device` | `auto` | `auto`, `cpu`, `gpu`, `multi-cpu`, `multi-gpu`, or `all` (GPUs + CPU together) |
+| `--num-gpus` | all detected | Cap number of GPUs used |
+| `--num-cpus` | auto | Logical CPU tower count for `multi-cpu` or `all` |
+| `--cpu-threads` | auto | Intra-op threads per CPU tower |
+| `--inter-op-threads` | auto | Inter-op thread pool size |
+| `--gpu-weight` | `1.0` | Relative batch weight per GPU in multi-device/`all` mode |
+| `--cpu-weight` | `0.25` | Relative batch weight per CPU tower in `all` mode |
+| `--no-gpu-memory-growth` | off | Pre-allocate full GPU memory instead of growing on demand |
+| `--gpu-memory-fraction` | `None` | Optional per-process VRAM fraction in `(0, 1]` |
+
+Examples (same `--device` flags work for `train.py` and `sample.py`):
+
+```bash
+# Multi-GPU
+python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
+    --device multi-gpu --batch-size 2048 -n 10000000 -o gen_passwords.txt
+
+# Multi-CPU (4 logical CPU towers, tuned threads)
+python3 train.py -i data/train.txt -o output \
+    --device multi-cpu --num-cpus 4 --batch-size 64
+
+# All local power (all GPUs + CPU weighted so CPU doesn't stall GPUs)
+python3 train.py -i data/train.txt -o output \
+    --device all --gpu-weight 1.0 --cpu-weight 0.25 --batch-size 128
+
+# Max power: 1 CPU (20 threads) + 1 GPU, ~90% VRAM/weight (instead of default 0.25 CPU weight)
+python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
+    --device all --num-gpus 1 --num-cpus 1 --cpu-threads 20 --inter-op-threads 4 \
+    --gpu-weight 1.0 --cpu-weight 0.9 --gpu-memory-fraction 0.9 \
+    --batch-size 4096 --flush-every 2000 -n 100000000 -o gen_passwords.txt
+
+python3 train.py -i data/train.txt -o output \
+    --device all --num-gpus 1 --num-cpus 1 --cpu-threads 20 --inter-op-threads 4 \
+    --gpu-weight 1.0 --cpu-weight 0.9 --gpu-memory-fraction 0.9 \
+    --batch-size 256
+
+# Full GPU power + complementary CPU (20 threads assisting without stalling GPU)
+python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
+    --device all --num-cpus 1 --cpu-threads 20 --inter-op-threads 4 \
+    --gpu-weight 1.0 --cpu-weight 0.15 --no-gpu-memory-growth \
+    --batch-size 4096 --flush-every 2000 -n 100000000 -o gen_passwords.txt
+
+python3 train.py -i data/train.txt -o output \
+    --device all --num-cpus 1 --cpu-threads 20 --inter-op-threads 4 \
+    --gpu-weight 1.0 --cpu-weight 0.15 --no-gpu-memory-growth \
+    --batch-size 256
+```
+
+> **Tip:** Default `--cpu-weight 0.25` assigns only 20% of each batch to the CPU (`0.25 / (1.0 + 0.25)`). Raise `--cpu-weight` (e.g. `0.9`), set `--cpu-threads` to match your core/thread count, and increase `--batch-size` for higher utilization. If the GPU starts waiting on the CPU, step `--cpu-weight` down slightly (e.g. `0.5`).
+>
+> **Sampling Performance Note:** On machines with a GPU, `sample.py` generates passwords **faster with GPU only** (`--device gpu` or `--device multi-gpu`) than with combined CPU+GPU (`--device all`), because each batch synchronizes all towers and the GPU ends up waiting for the slower CPU tower and host/device transfers.
+>
+> **Tuning `--batch-size` for Max GPU Power:** The default `--batch-size 64` underutilizes modern GPUs. Run `nvidia-smi -l 1` in another terminal and double `--batch-size` in powers of two until VRAM reaches ~85–90% or throughput plateaus (`1024 → 2048 → 4096 → 8192 → 16384` for `sample.py`, `64 → 128 → 256 → 512` for `train.py`; watch JSD/critic loss when training with large batches). On OOM, step back one level. Pair with `--device gpu` (or `multi-gpu`, where total `--batch-size` is split across GPUs) and `--no-gpu-memory-growth` on dedicated GPUs; adjust `--flush-every` (e.g. `500`) on `sample.py` to keep RAM bounded while avoiding disk bottlenecks.
+
+### Multi-Computer LAN Sampling
+
+On the coordinator (bind `0.0.0.0` for LAN access; pass `--no-lan-include-local` if it should only coordinate):
+
+```bash
+export PASSGAN_LAN_TOKEN="your-shared-secret"
+python3 sample.py \
+    -i pretrained -c pretrained/checkpoints/195000.ckpt \
+    -o gen_passwords.txt -n 100000000 -b 1024 \
+    --device all \
+    --lan-coordinator --lan-host 0.0.0.0 --lan-port 8765 \
+    --lan-shard-size 65536 --lan-lease-seconds 300
+```
+
+On each additional LAN computer (CPU, GPU, multi-GPU, or CPU+GPU):
+
+```bash
+export PASSGAN_LAN_TOKEN="your-shared-secret"
+python3 cluster.py worker \
+    --task sample \
+    --coordinator http://COORDINATOR_IP:8765 \
+    -i pretrained -c pretrained/checkpoints/195000.ckpt \
+    --device all
+```
+
+Shards are streamed directly to disk on the coordinator (bounded memory). If a worker disconnects, its lease expires and the shard is reassigned automatically.
+
+### Multi-Computer LAN Training
+
+On the coordinator (owns authoritative parameters, dataset, JSD logs, and checkpoints):
+
+```bash
+export PASSGAN_LAN_TOKEN="your-shared-secret"
+python3 train.py \
+    -i data/train.txt -o output -b 64 \
+    --device all \
+    --lan-coordinator --lan-host 0.0.0.0 --lan-port 8765 \
+    --lan-min-workers 2
+```
+
+On each LAN worker (no full dataset file required on workers):
+
+```bash
+export PASSGAN_LAN_TOKEN="your-shared-secret"
+python3 cluster.py worker \
+    --task train \
+    --coordinator http://COORDINATOR_IP:8765 \
+    --device all
+```
+
+Workers fetch versioned model weights and micro-batches over HTTP using raw little-endian binary frames (**no `pickle` over the network**), compute local critic + generator gradients, and submit finite-checked gradients for exact weighted averaging on the coordinator.
+
+> **LAN Security Note:** Run LAN mode on a trusted private network with `--lan-token` / `PASSGAN_LAN_TOKEN` set, or tunnel through SSH/VPN for untrusted networks.
+
+## Running Unit Tests
+
+Tests use Python's standard `unittest` framework:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Tests cover dataset streaming/filtering, character map compatibility (including all included pretrained models), n-gram metrics edge cases, `data/clean.py`, `tflib` helpers/parameter aliasing/plotting fallback, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with auth and fault recovery, and CLI argument validation. When `tensorflow` is installed, the suite also runs end-to-end TensorFlow graph tests (`batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, and pretrained checkpoint restoration).
+
+## Typical Hash-Cracking Workflow
+
+1. Build a custom personalized wordlist and run a straight attack.
+2. Apply rules to the personalized wordlist.
+3. Run a straight attack using common leaked wordlists.
+4. Apply rules to those wordlists.
+5. Generate PassGAN candidates, merge/deduplicate with the original wordlist, and run a straight attack.
+6. Continue with brute-force or mask attacks for remaining keyspace.
 
 ## Attribution and License
 
-This code is released under an [MIT License](https://github.com/igul222/improved_wgan_training/blob/master/LICENSE). You are free to use, modify, distribute, or sell it under those terms. 
+Released under the [MIT License](LICENSE).
 
-The majority of the credit for the code in this repository goes to @igul222 for his work on the [improved_wgan_training](https://github.com/igul222/improved_wgan_training). I've simply modularized his code a bit, added a command-line interface, and specialized it for the PassGAN paper.
-
-The PassGAN [research and paper](https://arxiv.org/abs/1709.00440) was published by Briland Hitaj, Paolo Gasti, Giuseppe Ateniese, Fernando Perez-Cruz.
+- Original WGAN-GP implementation by `@igul222` ([improved_wgan_training](https://github.com/igul222/improved_wgan_training)).
+- PassGAN paper by Briland Hitaj, Paolo Gasti, Giuseppe Ateniese, and Fernando Perez-Cruz ([arXiv:1709.00440](https://arxiv.org/abs/1709.00440)).
