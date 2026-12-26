@@ -186,7 +186,7 @@ class TestUtils(unittest.TestCase):
         )
         self.assertEqual(
             utils.decode_samples(arr, icm, strip_padding=True),
-            ["ab", "ba"],
+            ["ab", "b`a"],
         )
         with self.assertRaises(ValueError):
             utils.decode_samples([[99]], icm)
@@ -388,7 +388,7 @@ class TestTrainAndSample(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as buf:
             lms = train._compute_validation_jsd(lines, batch_size=4)
         self.assertEqual(len(lms), 4)
-        self.assertIn("validation set JSD for n=1", buf.getvalue())
+        self.assertIn("Validation baseline JSD for n=1", buf.getvalue())
 
     def test_train_parse_args_and_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

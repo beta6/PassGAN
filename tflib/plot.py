@@ -11,6 +11,8 @@ from typing import Dict
 
 import numpy as np
 
+import console
+
 _since_beginning: Dict[str, Dict[int, float]] = collections.defaultdict(dict)
 _since_last_flush: Dict[str, Dict[int, float]] = collections.defaultdict(dict)
 _iter = [0]
@@ -52,12 +54,12 @@ def _get_pyplot():
         return plt
     except ImportError:
         if not _matplotlib_warned:
-            warnings.warn(
+            msg = (
                 "matplotlib is not installed; skipping plot image generation "
-                "(metrics will still be printed and saved to log.pkl).",
-                RuntimeWarning,
-                stacklevel=2,
+                "(metrics will still be printed and saved to log.pkl)."
             )
+            console.warn(msg, component="plot")
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
             _matplotlib_warned = True
         return None
 
@@ -104,7 +106,7 @@ def flush() -> None:
             finally:
                 plt.close(fig)
 
-    print(f"iter {_iter[0]}\t" + "\t".join(prints))
+    console.prog(f"iter {_iter[0]} | " + " | ".join(prints), component="metrics")
     _since_last_flush.clear()
 
     serializable = {k: dict(v) for k, v in _since_beginning.items()}

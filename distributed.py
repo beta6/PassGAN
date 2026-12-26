@@ -28,6 +28,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+import console
+
 DEFAULT_LAN_HOST = "127.0.0.1"
 DEFAULT_LAN_PORT = 8765
 DEFAULT_SHARD_SIZE = 65536
@@ -233,12 +235,16 @@ def _http_request(
     content_type: Optional[str] = None,
     token: Optional[str] = None,
     timeout: float = 60.0,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     url = base_url.rstrip("/") + path
+    hdrs = _auth_headers(token, content_type)
+    if extra_headers:
+        hdrs.update(extra_headers)
     req = urllib.request.Request(
         url,
         data=body,
-        headers=_auth_headers(token, content_type),
+        headers=hdrs,
         method=method,
     )
     try:
@@ -371,6 +377,10 @@ class ShardQueue:
                 and shard.assigned_to is not None
                 and now >= shard.lease_expires_at
             ):
+                console.warn(
+                    f"Lease expired for shard {shard.shard_id} (worker={shard.assigned_to}); requeueing.",
+                    component="lan",
+                )
                 shard.assigned_to = None
                 shard.lease_expires_at = 0.0
                 self._pending.append(shard.shard_id)
@@ -506,12 +516,18 @@ class SamplingCoordinatorServer:
                 elif parsed.path == "/task":
                     qs = urllib.parse.parse_qs(parsed.query)
                     worker_id = qs.get("worker_id", ["anon"])[0]
-                    coordinator._mark_worker(worker_id)
+                    is_new = coordinator._mark_worker(worker_id)
+                    if is_new:
+                        console.info(f"Worker joined sampling job: {worker_id}", component="lan")
                     shard = coordinator.queue.acquire(worker_id)
                     if shard is None:
                         st = coordinator.queue.status()
                         self._send_json(200, {"done": st["done"], "task": None})
                     else:
+                        console.debug(
+                            f"Assigned shard {shard.shard_id} ({shard.num_samples:,} samples) -> {worker_id}",
+                            component="lan",
+                        )
                         self._send_json(
                             200,
                             {
@@ -549,7 +565,18 @@ class SamplingCoordinatorServer:
                     except UnicodeDecodeError:
                         self._send_json(400, {"error": "Result body must be valid UTF-8."})
                         return
-                    lines = text.splitlines()
+                    # Use split('\n') + optional X-Sample-Count so empty lines and Unicode separators
+                    # are preserved 1:1 instead of being altered by splitlines().
+                    declared_count = self.headers.get("X-Sample-Count")
+                    if declared_count is not None:
+                        try:
+                            expected_n = int(declared_count)
+                        except ValueError:
+                            self._send_json(400, {"error": "Invalid X-Sample-Count header."})
+                            return
+                        lines = [] if (expected_n == 0 and text == "") else text.split("\n")
+                    else:
+                        lines = [] if text == "" else text.split("\n")
                     try:
                         accepted = coordinator.submit_result(shard_id, lines)
                     except KeyError as exc:
@@ -578,9 +605,11 @@ class SamplingCoordinatorServer:
         self._server.auth_token = self.auth_token  # type: ignore[attr-defined]
         self._thread: Optional[threading.Thread] = None
 
-    def _mark_worker(self, worker_id: str) -> None:
+    def _mark_worker(self, worker_id: str) -> bool:
         with self._workers_lock:
+            is_new = worker_id not in self._workers
             self._workers[worker_id] = time.monotonic()
+            return is_new
 
     @property
     def address(self) -> Tuple[str, int]:
@@ -670,22 +699,43 @@ class SamplingWorkerClient:
             content_type="text/plain; charset=utf-8",
             token=self.auth_token,
             timeout=self.timeout,
+            extra_headers={"X-Sample-Count": str(len(lines))},
         )
         if status != 200:
             raise RuntimeError(f"POST /result failed ({status}): {body.decode('utf-8', 'replace')}")
         return json.loads(body.decode("utf-8"))
 
+    def release_shard(self, shard_id: int) -> None:
+        """Best-effort release of an uncompleted shard so another worker can take it."""
+        qs = urllib.parse.urlencode({"shard_id": shard_id})
+        try:
+            _http_request(
+                self.coordinator_url,
+                "POST",
+                f"/release?{qs}",
+                body=b"",
+                token=self.auth_token,
+                timeout=min(self.timeout, 10.0),
+            )
+        except (urllib.error.URLError, OSError):
+            pass
+
     def run(
         self,
         generator_fn: Callable[[Dict[str, Any]], Sequence[str]],
         stop_event: Optional[threading.Event] = None,
+        submit_retries: int = 2,
     ) -> int:
         """Continuously fetch shards, invoke ``generator_fn(task)``, and submit results."""
         total_generated = 0
         while stop_event is None or not stop_event.is_set():
             try:
                 done, task = self.fetch_task()
-            except (urllib.error.URLError, RuntimeError, OSError):
+            except (urllib.error.URLError, RuntimeError, OSError) as exc:
+                console.warn(
+                    f"Coordinator unreachable ({exc}); retrying in {self.poll_interval:.1f}s...",
+                    component="worker",
+                )
                 if stop_event is not None and stop_event.wait(self.poll_interval):
                     break
                 if stop_event is None:
@@ -693,17 +743,55 @@ class SamplingWorkerClient:
                 continue
 
             if done:
+                console.ok("Coordinator signaled job complete.", component="worker")
                 break
             if task is None:
+                console.debug("No shards available right now; waiting...", component="worker")
                 if stop_event is not None and stop_event.wait(self.poll_interval):
                     break
                 if stop_event is None:
                     time.sleep(self.poll_interval)
                 continue
 
-            lines = list(generator_fn(task))
-            self.submit_result(task["shard_id"], lines)
+            shard_id = task["shard_id"]
+            console.task(
+                f"Generating shard #{shard_id} ({task['num_samples']:,} samples)...",
+                component="worker",
+            )
+            try:
+                lines = list(generator_fn(task))
+            except Exception:
+                self.release_shard(shard_id)
+                raise
+
+            submitted = False
+            for attempt in range(submit_retries + 1):
+                try:
+                    self.submit_result(shard_id, lines)
+                    submitted = True
+                    break
+                except (urllib.error.URLError, RuntimeError, OSError) as exc:
+                    if attempt < submit_retries:
+                        console.warn(
+                            f"Failed submitting shard #{shard_id} ({exc}); retrying "
+                            f"({attempt + 1}/{submit_retries})...",
+                            component="worker",
+                        )
+                        time.sleep(self.poll_interval)
+                    else:
+                        console.error(
+                            f"Giving up on shard #{shard_id} after {submit_retries + 1} attempts; releasing.",
+                            component="worker",
+                        )
+                        self.release_shard(shard_id)
+            if not submitted:
+                continue
+
             total_generated += len(lines)
+            console.ok(
+                f"Submitted shard #{shard_id} ({len(lines):,} samples; total={total_generated:,})",
+                component="worker",
+            )
         return total_generated
 
 
@@ -993,6 +1081,10 @@ class TrainingCoordinatorServer:
                 "device_summary": device_summary,
                 "last_seen": time.monotonic(),
             }
+        console.info(
+            f"Training worker registered: {wid} (weight={weight:g}, {device_summary})",
+            component="lan",
+        )
         return {
             "worker_id": wid,
             "job_id": self.job_id,

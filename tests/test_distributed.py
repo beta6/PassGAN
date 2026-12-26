@@ -229,6 +229,7 @@ class TestGradientAggregatorAndTrainingLAN(unittest.TestCase):
                 bad.register()
 
             errors = []
+            step_barrier = threading.Barrier(2, timeout=5.0)
 
             def run_worker(wid: str, grad_val: float, sample_count: int):
                 try:
@@ -254,7 +255,8 @@ class TestGradientAggregatorAndTrainingLAN(unittest.TestCase):
                             disc_cost=1.0,
                             grads=grads,
                         )
-                        self.assertIn(status, (200, 409))
+                        self.assertEqual(status, 200)
+                        step_barrier.wait()
                 except Exception as exc:
                     errors.append(exc)
 
