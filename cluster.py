@@ -11,6 +11,7 @@ from typing import Optional
 import numpy as np
 
 import compute
+import console
 import distributed
 import sample
 import tflib as lib
@@ -83,6 +84,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="HTTP request timeout in seconds (default: 120).",
     )
     compute.add_compute_args(worker_p)
+    console.add_log_args(worker_p)
 
     args = parser.parse_args(argv)
 
@@ -120,8 +122,12 @@ def run_sample_worker(args: argparse.Namespace) -> int:
     tf.disable_v2_behavior()
     cfg = compute.compute_config_from_args(args)
     plan = compute.resolve_devices(cfg)
-    print(f"[worker:sample] {plan.summary()}")
+    console.get_logger().banner(
+        "PassGAN LAN Sampling Worker",
+        f"Coordinator: {args.coordinator} | {plan.summary()}",
+    )
 
+    console.task(f"Loading character maps from {args.input_dir}...", component="worker")
     charmap, inv_charmap = utils.load_charmaps(args.input_dir)
     client = distributed.SamplingWorkerClient(
         coordinator_url=args.coordinator,
@@ -152,13 +158,19 @@ def run_sample_worker(args: argparse.Namespace) -> int:
             lib.delete_all_params()
             lib.delete_param_aliases()
             tf.reset_default_graph()
+            console.task(
+                f"Building generator graph (batch={batch_size}, seq={seq_len}, dim={layer_dim})",
+                component="worker",
+            )
             fake_inputs = compute.build_multi_device_sample_graph(
                 batch_size, seq_len, layer_dim, len(charmap), plan
             )
             saver = tf.train.Saver(var_list=lib.params_with_name("Generator"))
             sess_cfg = compute.build_session_config(plan, cfg)
             session = tf.Session(config=sess_cfg)
+            console.task(f"Restoring checkpoint {args.checkpoint}...", component="worker")
             saver.restore(session, args.checkpoint)
+            console.ok(f"Checkpoint ready: {args.checkpoint}", component="worker")
             cached_key = key
 
         if task.get("seed") is not None:
@@ -179,11 +191,11 @@ def run_sample_worker(args: argparse.Namespace) -> int:
     stop_event = threading.Event()
     try:
         total = client.run(gen_shard, stop_event=stop_event)
-        print(f"[worker:sample] completed {total} samples.")
+        console.ok(f"Sampling worker finished ({total:,} samples contributed).", component="worker")
         return total
     except KeyboardInterrupt:
         stop_event.set()
-        print("\n[worker:sample] stopped by user.")
+        console.warn("Sampling worker stopped by user.", component="worker")
         return 0
     finally:
         close_session()
@@ -196,7 +208,10 @@ def run_train_worker(args: argparse.Namespace) -> int:
     tf.disable_v2_behavior()
     cfg = compute.compute_config_from_args(args)
     plan = compute.resolve_devices(cfg)
-    print(f"[worker:train] {plan.summary()}")
+    console.get_logger().banner(
+        "PassGAN LAN Training Worker",
+        f"Coordinator: {args.coordinator} | {plan.summary()}",
+    )
 
     client = distributed.TrainingWorkerClient(
         coordinator_url=args.coordinator,
@@ -206,8 +221,14 @@ def run_train_worker(args: argparse.Namespace) -> int:
         device_summary=plan.summary(),
         timeout=args.timeout,
     )
+    console.task("Registering with training coordinator...", component="worker")
     reg = client.register()
     tcfg = reg["config"]
+    console.ok(
+        f"Registered as {reg['worker_id']} (step={reg['step']}/{reg['total_iters']}, "
+        f"batch={tcfg['batch_size']}, seq={tcfg['seq_length']})",
+        component="worker",
+    )
 
     lib.delete_all_params()
     lib.delete_param_aliases()
@@ -234,15 +255,29 @@ def run_train_worker(args: argparse.Namespace) -> int:
     disc_grad_tensors = [g for g, _v in graph["disc_grads_and_vars"]]
     sess_cfg = compute.build_session_config(plan, cfg)
     steps_done = 0
+    reporter = console.ProgressReporter(
+        label="Training steps",
+        total=int(reg.get("total_iters", 0)) or None,
+        unit="steps",
+        interval_seconds=2.0,
+        component="worker",
+    )
 
     with tf.Session(config=sess_cfg) as session:
+        console.task("Initializing worker TensorFlow session...", component="worker")
         session.run(tf.global_variables_initializer())
+        console.ok("Worker session initialized; pulling tasks.", component="worker")
         try:
             while True:
                 meta, batches, weights = client.fetch_task()
                 if meta.get("done"):
+                    console.ok("Coordinator signaled training complete.", component="worker")
                     break
                 if weights:
+                    console.debug(
+                        f"Synced model weights v{meta['model_version']} ({len(weights)} tensors)",
+                        component="worker",
+                    )
                     feed = {assign_phs[name]: arr for name, arr in weights if name in assign_phs}
                     session.run(assign_ops, feed_dict=feed)
 
@@ -261,6 +296,7 @@ def run_train_worker(args: argparse.Namespace) -> int:
                 g_grads = session.run(gen_grad_tensors)
 
                 n = float(len(batches))
+                mean_cost = float(np.mean(disc_costs))
                 packed = [
                     (f"gen:{var.name}", np.asarray(g_val, dtype=np.float32))
                     for var, g_val in zip(gen_params, g_grads)
@@ -271,35 +307,48 @@ def run_train_worker(args: argparse.Namespace) -> int:
                 status, resp = client.submit_grads(
                     step=int(meta["step"]),
                     sample_count=int(meta["sample_count"]),
-                    disc_cost=float(np.mean(disc_costs)),
+                    disc_cost=mean_cost,
                     grads=packed,
                 )
                 if status == 200:
                     steps_done += 1
+                    reporter.maybe_report(
+                        int(meta["step"]) + 1, extra=f"disc_cost={mean_cost:.4f}"
+                    )
                     if resp.get("done"):
+                        console.ok("Training finished.", component="worker")
                         break
                 elif status == 409:
                     # Step already moved forward; fetch latest task.
+                    console.warn(
+                        f"Step {meta['step']} already advanced on coordinator; syncing latest.",
+                        component="worker",
+                    )
                     continue
                 else:
                     raise RuntimeError(f"POST /train/grads failed ({status}): {resp}")
         except KeyboardInterrupt:
-            print("\n[worker:train] stopped by user.")
+            console.warn("Training worker stopped by user.", component="worker")
         except Exception as exc:
-            print(f"[worker:train] error: {exc}")
+            console.error(f"Training worker error: {exc}", component="worker")
             time.sleep(1.0)
             raise
 
-    print(f"[worker:train] finished after {steps_done} gradient submissions.")
+    console.ok(f"Worker finished after {steps_done:,} gradient submissions.", component="worker")
     return steps_done
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
-    if args.task == "sample":
-        run_sample_worker(args)
-    else:
-        run_train_worker(args)
+    console.configure_from_args(args)
+    console.info(f"Starting PassGAN LAN {args.task} worker...", component="worker")
+    try:
+        if args.task == "sample":
+            run_sample_worker(args)
+        else:
+            run_train_worker(args)
+    finally:
+        console.close_logger()
     return 0
 
 

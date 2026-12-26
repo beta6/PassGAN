@@ -16,6 +16,7 @@ from typing import Callable, Optional, Sequence
 import numpy as np
 
 import compute
+import console
 import distributed
 import tflib as lib
 import utils
@@ -100,6 +101,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
     compute.add_compute_args(parser)
     distributed.add_lan_coordinator_args(parser, include_sampling=True)
+    console.add_log_args(parser)
 
     args = parser.parse_args(argv)
 
@@ -172,6 +174,25 @@ def generate_with_session(
     written = 0
     buffered: list[str] = []
     then = time.time()
+    # Emit live progress every second even between large disk flushes so output never stalls silently.
+    reporter = (
+        console.ProgressReporter(
+            label="Sampling",
+            total=num_samples,
+            unit="pw",
+            interval_seconds=1.0,
+            component="sample",
+        )
+        if log_label
+        else None
+    )
+
+    if log_label:
+        console.info(
+            f"Generating {num_samples:,} passwords in {total_batches:,} batches "
+            f"(first GPU/CPU batch may take a moment to warm up)...",
+            component="sample",
+        )
 
     for batch_idx in range(total_batches):
         raw_samples = session.run(fake_inputs)
@@ -183,16 +204,27 @@ def generate_with_session(
         decoded = utils.decode_samples(token_indices, inv_charmap, strip_padding=True)
         buffered.extend(decoded)  # type: ignore[arg-type]
 
+        if reporter is not None:
+            generated_so_far = written + len(buffered)
+            # Always confirm the very first batch finished so users know kernels warmed up.
+            reporter.maybe_report(
+                generated_so_far,
+                extra=f"batch {batch_idx + 1:,}/{total_batches:,}",
+                force=(batch_idx == 0),
+            )
+
         if (batch_idx + 1) % flush_every == 0:
             flushed = len(buffered)
             on_chunk(buffered)
             written += flushed
-            buffered.clear()
+            # Replace list instead of .clear() so callbacks retaining chunk references stay valid.
+            buffered = []
             if log_label:
                 elapsed = time.time() - then
-                print(
-                    f"wrote {flushed} samples to {log_label} "
-                    f"in {elapsed:.2f} seconds. {written} total."
+                console.ok(
+                    f"Flushed {flushed:,} samples to {log_label} in {elapsed:.2f}s "
+                    f"(written {written:,}/{num_samples:,})",
+                    component="sample",
                 )
                 then = time.time()
 
@@ -200,7 +232,12 @@ def generate_with_session(
         flushed = len(buffered)
         on_chunk(buffered)
         written += flushed
-        buffered.clear()
+        buffered = []
+        if log_label:
+            console.ok(
+                f"Flushed final {flushed:,} samples to {log_label} (total {written:,})",
+                component="sample",
+            )
 
     return written
 
@@ -208,16 +245,22 @@ def generate_with_session(
 def _prepare_session_and_graph(
     args: argparse.Namespace, vocab_size: int, cfg: compute.ComputeConfig
 ):
+    # Lazy TF import keeps CLI validation fast; inform users because import takes a few seconds.
+    console.task(
+        "Importing TensorFlow and resolving compute devices (may take a few seconds)...",
+        component="sample",
+    )
     import tensorflow.compat.v1 as tf
 
     tf.disable_v2_behavior()
     plan = compute.resolve_devices(cfg)
-    print(f"[compute] {plan.summary()}")
+    console.info(plan.summary(), component="compute")
     compute.check_memory_budget(
         args.batch_size, args.seq_length, args.layer_dim, vocab_size, training=False
     )
 
     if args.seed is not None:
+        console.info(f"Using deterministic seed: {args.seed}", component="sample")
         np.random.seed(args.seed)
         tf.set_random_seed(args.seed)
 
@@ -253,10 +296,17 @@ def _generate_lan_coordinator(args: argparse.Namespace, charmap, inv_charmap) ->
         base_seed=args.seed,
     ) as coord:
         start = time.time()
-        print(
-            f"[lan] sampling coordinator listening at {coord.url} "
-            f"(bind={args.lan_host}:{coord.address[1]}, total={args.num_samples}, "
-            f"shard_size={args.lan_shard_size}, local_worker={include_local})"
+        console.get_logger().banner(
+            "PassGAN LAN Sampling Coordinator",
+            f"Listening at {coord.url} (bind={args.lan_host}:{coord.address[1]}) | "
+            f"target={args.num_samples:,} | shard={args.lan_shard_size:,} | local_worker={include_local}",
+        )
+        reporter = console.ProgressReporter(
+            label="LAN sampling",
+            total=args.num_samples,
+            unit="pw",
+            interval_seconds=2.0,
+            component="lan",
         )
 
         try:
@@ -265,13 +315,24 @@ def _generate_lan_coordinator(args: argparse.Namespace, charmap, inv_charmap) ->
                     args, len(charmap), cfg
                 )
                 with tf.Session(config=sess_config) as session:
+                    console.task(f"Restoring checkpoint {args.checkpoint}...", component="sample")
                     saver.restore(session, args.checkpoint)
+                    console.ok(f"Checkpoint loaded: {args.checkpoint}", component="sample")
                     while not coord.queue.is_done:
                         shard = coord.queue.acquire("coordinator-local")
                         if shard is None:
+                            st = coord.queue.status()
+                            reporter.maybe_report(
+                                st["completed_samples"],
+                                extra=f"waiting on {st['in_flight_shards']} remote shard(s)",
+                            )
                             if coord.wait_until_done(timeout=0.5):
                                 break
                             continue
+                        console.task(
+                            f"Local worker generating shard #{shard.shard_id} ({shard.num_samples:,} samples)...",
+                            component="local",
+                        )
                         lines: list[str] = []
                         generate_with_session(
                             session,
@@ -284,33 +345,40 @@ def _generate_lan_coordinator(args: argparse.Namespace, charmap, inv_charmap) ->
                         )
                         coord.submit_result(shard.shard_id, lines)
                         st = coord.queue.status()
-                        print(
-                            f"[lan] local finished shard {shard.shard_id} "
-                            f"({st['completed_samples']}/{st['total_samples']})"
+                        reporter.maybe_report(
+                            st["completed_samples"],
+                            extra=f"shard #{shard.shard_id} done | in_flight={st['in_flight_shards']}",
+                            force=True,
                         )
             else:
-                last_done = 0
+                console.info("Coordinator-only mode: waiting for LAN workers to join...", component="lan")
                 while not coord.wait_until_done(timeout=2.0):
                     st = coord.queue.status()
-                    if st["completed_samples"] != last_done:
-                        last_done = st["completed_samples"]
-                        print(
-                            f"[lan] progress: {last_done}/{st['total_samples']} "
-                            f"(in_flight={st['in_flight_shards']}, workers={st['workers_seen']})"
-                        )
+                    reporter.maybe_report(
+                        st["completed_samples"],
+                        extra=f"in_flight={st['in_flight_shards']} workers={st['workers_seen']}",
+                        force=True,
+                    )
         except KeyboardInterrupt:
-            print("\n[lan] coordinator interrupted; flushing completed shards.")
+            console.warn("Coordinator interrupted; completed shards are already saved.", component="lan")
 
         final = coord.queue.status()
-        print(
-            f"finished generating {final['completed_samples']} samples "
-            f"in {time.time() - start:.2f} seconds"
+        console.ok(
+            f"Finished generating {final['completed_samples']:,} samples in "
+            f"{console.format_duration(time.time() - start)} -> {args.output}",
+            component="sample",
         )
         return int(final["completed_samples"])
 
 
 def generate(args: argparse.Namespace) -> int:
     """Restore a checkpoint and generate exactly ``args.num_samples`` passwords."""
+    console.get_logger().banner(
+        "PassGAN Password Sampling",
+        f"model={args.input_dir} | target={args.num_samples:,} | batch={args.batch_size} | "
+        f"seq={args.seq_length} | out={args.output}",
+    )
+    console.task(f"Loading character maps from {args.input_dir}...", component="sample")
     charmap, inv_charmap = getmaps(args)
 
     if getattr(args, "lan_coordinator", False):
@@ -320,13 +388,20 @@ def generate(args: argparse.Namespace) -> int:
     output_dir = os.path.dirname(os.path.abspath(args.output))
     os.makedirs(output_dir, exist_ok=True)
     mode = "a" if args.append else "w"
+    console.info(
+        f"Output mode: {'append' if args.append else 'overwrite'} -> {args.output}",
+        component="sample",
+    )
 
     tf, saver, fake_inputs, sess_config = _prepare_session_and_graph(
         args, len(charmap), cfg
     )
     start = time.time()
     with tf.Session(config=sess_config) as session:
+        console.task(f"Restoring checkpoint {args.checkpoint}...", component="sample")
         saver.restore(session, args.checkpoint)
+        console.ok(f"Checkpoint loaded: {args.checkpoint}", component="sample")
+        console.task("Starting password generation...", component="sample")
         with open(args.output, mode, encoding="utf-8") as out_file:
             written = generate_with_session(
                 session,
@@ -339,13 +414,23 @@ def generate(args: argparse.Namespace) -> int:
                 log_label=args.output,
             )
 
-    print(f"finished generating {written} samples in {time.time() - start:.2f} seconds")
+    console.ok(
+        f"Finished generating {written:,} samples in "
+        f"{console.format_duration(time.time() - start)} -> {args.output}",
+        component="sample",
+    )
     return written
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    # Announce startup immediately before argument/file checks so console is never silent.
     args = parse_args(argv)
-    generate(args)
+    console.configure_from_args(args)
+    console.info("Starting PassGAN sampler...", component="sample")
+    try:
+        generate(args)
+    finally:
+        console.close_logger()
     return 0
 
 

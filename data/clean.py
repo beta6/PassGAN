@@ -5,7 +5,14 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import sys
 from typing import Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import console  # noqa: E402
 
 _DISALLOWED_NO_SPACE = re.compile(
     r"[^a-zA-Z0-9!\"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~]"
@@ -49,6 +56,15 @@ def clean_file(
     pattern = _DISALLOWED_ALLOW_SPACE if allow_spaces else _DISALLOWED_NO_SPACE
     kept = 0
     skipped = 0
+    # Report cleaning progress every second while streaming large wordlists.
+    reporter = console.ProgressReporter(
+        label="Cleaning", unit="lines", interval_seconds=1.0, component="clean"
+    )
+    console.task(
+        f"Filtering {input_file} ({os.path.getsize(input_file) / (1024 * 1024):.1f} MiB) "
+        f"-> {output_file} (max_length={max_length}, allow_spaces={allow_spaces})",
+        component="clean",
+    )
 
     with open(input_file, "rb") as in_file, open(
         output_file, "w", encoding="ascii"
@@ -60,7 +76,12 @@ def clean_file(
                 kept += 1
             else:
                 skipped += 1
+            reporter.maybe_report(kept + skipped, extra=f"kept={kept:,} skipped={skipped:,}")
 
+    console.ok(
+        f"Finished cleaning: kept {kept:,}, skipped {skipped:,} -> {output_file}",
+        component="clean",
+    )
     return kept, skipped
 
 
@@ -82,6 +103,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Keep lines containing ASCII space characters.",
     )
+    console.add_log_args(parser)
     args = parser.parse_args(argv)
     if args.max_length <= 0:
         parser.error("--max-length must be a positive integer.")
@@ -94,13 +116,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    kept, skipped = clean_file(
-        args.input_file,
-        args.output_file,
-        max_length=args.max_length,
-        allow_spaces=args.allow_spaces,
-    )
-    print(f"Cleaned {args.input_file} -> {args.output_file}: kept {kept}, skipped {skipped}.")
+    console.configure_from_args(args)
+    console.info("Starting PassGAN wordlist cleaner...", component="clean")
+    try:
+        clean_file(
+            args.input_file,
+            args.output_file,
+            max_length=args.max_length,
+            allow_spaces=args.allow_spaces,
+        )
+    finally:
+        console.close_logger()
     return 0
 
 

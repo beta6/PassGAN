@@ -15,6 +15,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+import console
 import models
 import tflib as lib
 
@@ -366,13 +367,13 @@ def check_memory_budget(
         return est, None, True
     ok = est <= int(avail * warn_fraction)
     if not ok:
-        warnings.warn(
+        msg = (
             f"Estimated batch memory ({est / (1024 ** 2):.1f} MiB) exceeds "
             f"{warn_fraction:.0%} of available RAM ({avail / (1024 ** 2):.1f} MiB). "
-            "Consider reducing --batch-size.",
-            RuntimeWarning,
-            stacklevel=2,
+            "Consider reducing --batch-size."
         )
+        console.warn(msg, component="compute")
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return est, avail, ok
 
 
@@ -474,6 +475,11 @@ def build_multi_device_sample_graph(
         for dev, count in zip(plan.devices, split_batch_weighted(batch_size, plan.weights))
         if count > 0
     ]
+    alloc_str = ", ".join(f"{d.name}={c}" for d, c in active_alloc)
+    console.info(
+        f"Building sampling graph across {len(active_alloc)} tower(s): {alloc_str} (ps={plan.ps_device})",
+        component="compute",
+    )
 
     tower_outputs = []
     for dev, sub_batch in active_alloc:
@@ -512,6 +518,12 @@ def build_multi_device_train_graph(
         if count > 0
     ]
     tower_sizes = [count for _dev, count in active_alloc]
+    alloc_str = ", ".join(f"{d.name}={c}" for d, c in active_alloc)
+    console.info(
+        f"Building WGAN-GP training graph across {len(active_alloc)} tower(s): "
+        f"{alloc_str} (ps={plan.ps_device})",
+        component="compute",
+    )
 
     real_inputs_discrete = tf.placeholder(
         tf.int32, shape=[batch_size, seq_length], name="real_inputs_discrete"

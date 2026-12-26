@@ -8,6 +8,7 @@ model architecture or checkpoint variable names.
 from __future__ import annotations
 
 import argparse
+import gc
 import math
 import os
 import threading
@@ -17,6 +18,7 @@ from typing import Dict, Iterator, Optional, Sequence, Tuple
 import numpy as np
 
 import compute
+import console
 import distributed
 import tflib as lib
 import tflib.plot
@@ -125,8 +127,50 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Optional random seed for reproducible training.",
     )
 
+    mem_group = parser.add_argument_group("memory optimization (large dictionaries)")
+    mem_group.add_argument(
+        "--storage",
+        choices=("auto", "memory", "disk"),
+        default="auto",
+        help="Dataset storage: 'memory' (compact uint8/uint16 array), 'disk' (streaming memmap), or 'auto' (default).",
+    )
+    mem_group.add_argument(
+        "--cache-dir",
+        default=None,
+        dest="cache_dir",
+        help="Directory for temporary disk-backed .mmap cache (default: <output-dir>/.cache).",
+    )
+    mem_group.add_argument(
+        "--max-dataset-ram-mb",
+        type=float,
+        default=None,
+        dest="max_dataset_ram_mb",
+        help="Max RAM (MiB) for encoded dataset before 'auto' switches to disk streaming.",
+    )
+    mem_group.add_argument(
+        "--chunk-size",
+        type=int,
+        default=65536,
+        dest="chunk_size",
+        help="Rows loaded per sequential chunk in disk streaming mode (default: 65536).",
+    )
+    mem_group.add_argument(
+        "--jsd-sample-size",
+        type=int,
+        default=200000,
+        dest="jsd_sample_size",
+        help="Max reservoir sample size used for baseline/reference JSD metrics (default: 200000).",
+    )
+    mem_group.add_argument(
+        "--keep-cache",
+        action="store_true",
+        dest="keep_cache",
+        help="Keep the temporary .mmap dataset cache file after training finishes.",
+    )
+
     compute.add_compute_args(parser)
     distributed.add_lan_coordinator_args(parser, include_training=True)
+    console.add_log_args(parser)
 
     args = parser.parse_args(argv)
 
@@ -154,6 +198,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error("--learning-rate must be a finite number > 0.")
     if args.max_vocab_size < 2:
         parser.error("--max-vocab-size must be at least 2.")
+    if args.chunk_size <= 0:
+        parser.error("--chunk-size must be a positive integer.")
+    if args.jsd_sample_size < 0:
+        parser.error("--jsd-sample-size must be >= 0.")
+    if args.max_dataset_ram_mb is not None and (
+        not math.isfinite(args.max_dataset_ram_mb) or args.max_dataset_ram_mb <= 0
+    ):
+        parser.error("--max-dataset-ram-mb must be a finite number > 0.")
 
     try:
         compute.compute_config_from_args(args)
@@ -197,13 +249,14 @@ def inf_train_gen(
     unk_idx = charmap.get(utils.UNK_TOKEN, 0)
     data = list(lines)
     generator = rng if rng is not None else np.random.default_rng()
+    idx_dtype = np.int32 if len(data) < (1 << 31) else np.int64
 
     while True:
-        indices = generator.permutation(len(data))
+        indices = generator.permutation(len(data)).astype(idx_dtype, copy=False)
         for start in range(0, len(data) - batch_size + 1, batch_size):
             batch_indices = indices[start : start + batch_size]
             yield np.array(
-                [[charmap.get(c, unk_idx) for c in data[idx]] for idx in batch_indices],
+                [[charmap.get(c, unk_idx) for c in data[int(idx)]] for idx in batch_indices],
                 dtype=np.int32,
             )
 
@@ -226,10 +279,11 @@ def _compute_validation_jsd(
         ]
         for i in range(4):
             jsd = true_split_lms[i].js_with(val_lms[i])
-            print(f"validation set JSD for n={i + 1}: {jsd}")
+            console.info(f"Validation baseline JSD for n={i + 1}: {jsd:.6f}", component="eval")
     else:
-        print(
-            "Dataset too small for a held-out validation split; skipping baseline JSD report."
+        console.warn(
+            "Dataset too small for a held-out validation split; skipping baseline JSD report.",
+            component="eval",
         )
 
     return [utils.NgramLanguageModel(i + 1, lines, tokenize=False) for i in range(4)]
@@ -259,9 +313,7 @@ def _log_iteration_samples(
 
 def _train_lan_coordinator(
     args: argparse.Namespace,
-    lines: Sequence[str],
-    charmap: Dict[str, int],
-    inv_charmap: list[str],
+    dataset: utils.EncodedDataset,
     true_char_ngram_lms: Sequence[utils.NgramLanguageModel],
     cfg: compute.ComputeConfig,
 ) -> None:
@@ -269,7 +321,7 @@ def _train_lan_coordinator(
 
     tf.disable_v2_behavior()
     plan = compute.resolve_devices(cfg)
-    print(f"[compute] coordinator {plan.summary()}")
+    console.info(f"Coordinator {plan.summary()}", component="compute")
 
     if args.seed is not None:
         np.random.seed(args.seed)
@@ -279,6 +331,8 @@ def _train_lan_coordinator(
     lib.delete_param_aliases()
     tf.reset_default_graph()
 
+    charmap = dataset.charmap
+    inv_charmap = dataset.inv_charmap
     vocab_size = len(charmap)
     graph = compute.build_multi_device_train_graph(
         batch_size=args.batch_size,
@@ -308,7 +362,7 @@ def _train_lan_coordinator(
     model_saver = tf.train.Saver()
     sess_config = compute.build_session_config(plan, cfg)
     rng = np.random.default_rng(args.seed)
-    gen = inf_train_gen(lines, args.batch_size, charmap, rng=rng)
+    gen = dataset.iter_batches(args.batch_size, rng=rng, chunk_size=args.chunk_size)
     gen_lock = threading.Lock()
     sess_lock = threading.Lock()
     last_saved_iter = -1
@@ -364,9 +418,19 @@ def _train_lan_coordinator(
             ckpt_path = os.path.join(
                 args.output_dir, "checkpoints", f"checkpoint_{step}.ckpt"
             )
+            console.task(f"Saving checkpoint at step {step:,} -> {ckpt_path}", component="ckpt")
             with sess_lock:
                 model_saver.save(session, ckpt_path)
+            console.ok(f"Saved checkpoint_{step}.ckpt", component="ckpt")
             last_saved_iter = step
+
+        reporter = console.ProgressReporter(
+            label="LAN training",
+            total=args.iters,
+            unit="iter",
+            interval_seconds=2.0,
+            component="lan",
+        )
 
         def apply_step(info: Dict) -> None:
             step = int(info["step"])
@@ -381,6 +445,7 @@ def _train_lan_coordinator(
 
             disc_cost_val = float(info["disc_cost"])
             lib.plot.plot("train disc cost", disc_cost_val)
+            reporter.maybe_report(step + 1, extra=f"disc_cost={disc_cost_val:.4f}")
             if step % 100 == 0 and step > 0:
                 _log_iteration_samples(args, step, generate_samples, true_char_ngram_lms)
             if step % args.save_every == 0 and step > 0:
@@ -410,10 +475,10 @@ def _train_lan_coordinator(
             port=args.lan_port,
             auth_token=args.lan_token,
         ) as coord:
-            print(
-                f"[lan] training coordinator listening at {coord.url} "
-                f"(bind={args.lan_host}:{coord.address[1]}, min_workers={args.lan_min_workers}, "
-                f"local_worker={include_local})"
+            console.get_logger().banner(
+                "PassGAN LAN Training Coordinator",
+                f"Listening at {coord.url} (bind={args.lan_host}:{coord.address[1]}) | "
+                f"min_workers={args.lan_min_workers} | local_worker={include_local}",
             )
             try:
                 if include_local:
@@ -433,147 +498,231 @@ def _train_lan_coordinator(
                             # Step advanced concurrently by remote workers; move to next step.
                             continue
                 else:
+                    console.info("Coordinator-only mode: waiting for LAN workers...", component="lan")
                     coord.wait_until_done()
 
                 if last_saved_iter != args.iters and coord.is_done:
                     save_checkpoint(args.iters)
                 lib.plot.flush()
+                console.ok(f"LAN training finished at step {coord.step:,}.", component="train")
             except KeyboardInterrupt:
-                print(f"\n[lan] training interrupted at step {coord.step}; flushing logs.")
+                console.warn(
+                    f"LAN training interrupted at step {coord.step:,}; flushing logs.",
+                    component="lan",
+                )
                 lib.plot.flush()
 
 
 def train(args: argparse.Namespace) -> None:
     """Run PassGAN WGAN-GP training according to ``args``."""
     cfg = compute.compute_config_from_args(args)
+    console.get_logger().banner(
+        "PassGAN WGAN-GP Training",
+        f"data={args.training_data} | out={args.output_dir} | iters={args.iters:,} | "
+        f"batch={args.batch_size} | seq={args.seq_length} | device={args.device} | storage={args.storage}",
+    )
+    console.task(f"Preparing output directories under {args.output_dir}...", component="train")
     initdirs(args)
 
-    lines, charmap, inv_charmap = utils.load_dataset(
+    hw = compute.detect_hardware()
+    cache_dir = args.cache_dir or os.path.join(args.output_dir, ".cache")
+
+    with utils.prepare_training_dataset(
         path=args.training_data,
         max_length=args.seq_length,
         max_vocab_size=args.max_vocab_size,
         encoding=args.encoding,
+        storage=args.storage,
+        cache_dir=cache_dir,
+        max_dataset_ram_mb=args.max_dataset_ram_mb,
+        available_ram_bytes=hw.available_ram_bytes,
+        jsd_sample_size=args.jsd_sample_size,
+        write_chunk_rows=args.chunk_size,
         seed=args.seed,
-    )
+        keep_cache=args.keep_cache,
+    ) as dataset:
+        if dataset.num_lines < args.batch_size:
+            raise ValueError(
+                f"Loaded {dataset.num_lines} usable passwords, fewer than --batch-size ({args.batch_size})."
+            )
 
-    if len(lines) < args.batch_size:
-        raise ValueError(
-            f"Loaded {len(lines)} usable passwords, fewer than --batch-size ({args.batch_size})."
+        charmap = dataset.charmap
+        inv_charmap = dataset.inv_charmap
+        savemaps(args, charmap, inv_charmap)
+
+        if dataset.sample_lines:
+            console.task(
+                f"Computing held-out n-gram JSD baselines on {len(dataset.sample_lines):,} sampled lines...",
+                component="eval",
+            )
+            true_char_ngram_lms = _compute_validation_jsd(
+                dataset.sample_lines, args.batch_size
+            )
+            # Free raw sample strings before TensorFlow allocates memory.
+            dataset.sample_lines.clear()
+            gc.collect()
+        else:
+            console.info(
+                "Skipping baseline JSD evaluation (--jsd-sample-size 0).",
+                component="eval",
+            )
+            true_char_ngram_lms = [
+                utils.NgramLanguageModel(i + 1, [], tokenize=False) for i in range(4)
+            ]
+
+        compute.check_memory_budget(
+            args.batch_size, args.seq_length, args.layer_dim, len(charmap), training=True
         )
 
-    savemaps(args, charmap, inv_charmap)
-    true_char_ngram_lms = _compute_validation_jsd(lines, args.batch_size)
+        if getattr(args, "lan_coordinator", False):
+            _train_lan_coordinator(args, dataset, true_char_ngram_lms, cfg)
+            return
 
-    compute.check_memory_budget(
-        args.batch_size, args.seq_length, args.layer_dim, len(charmap), training=True
-    )
+        # Lazy TF import keeps CLI parsing fast; announce because first import can pause briefly.
+        console.task(
+            "Importing TensorFlow and resolving compute devices (may take a few seconds)...",
+            component="train",
+        )
+        import tensorflow.compat.v1 as tf
 
-    if getattr(args, "lan_coordinator", False):
-        _train_lan_coordinator(args, lines, charmap, inv_charmap, true_char_ngram_lms, cfg)
-        return
+        tf.disable_v2_behavior()
 
-    import tensorflow.compat.v1 as tf
+        plan = compute.resolve_devices(cfg)
+        console.info(plan.summary(), component="compute")
 
-    tf.disable_v2_behavior()
+        if args.seed is not None:
+            console.info(f"Using deterministic seed: {args.seed}", component="train")
+            np.random.seed(args.seed)
+            tf.set_random_seed(args.seed)
 
-    plan = compute.resolve_devices(cfg)
-    print(f"[compute] {plan.summary()}")
+        lib.delete_all_params()
+        lib.delete_param_aliases()
+        tf.reset_default_graph()
 
-    if args.seed is not None:
-        np.random.seed(args.seed)
-        tf.set_random_seed(args.seed)
+        graph = compute.build_multi_device_train_graph(
+            batch_size=args.batch_size,
+            seq_length=args.seq_length,
+            layer_dim=args.layer_dim,
+            vocab_size=len(charmap),
+            lamb=args.lamb,
+            learning_rate=args.learning_rate,
+            plan=plan,
+        )
+        console.info(f"Tower batch split: {graph['tower_sizes']}", component="compute")
 
-    lib.delete_all_params()
-    lib.delete_param_aliases()
-    tf.reset_default_graph()
+        lib.plot.reset(args.output_dir)
 
-    graph = compute.build_multi_device_train_graph(
-        batch_size=args.batch_size,
-        seq_length=args.seq_length,
-        layer_dim=args.layer_dim,
-        vocab_size=len(charmap),
-        lamb=args.lamb,
-        learning_rate=args.learning_rate,
-        plan=plan,
-    )
-    print(f"[compute] tower batch split: {graph['tower_sizes']}")
+        # Create a single Saver outside the loop to avoid growing the TF graph.
+        model_saver = tf.train.Saver()
+        sess_config = compute.build_session_config(plan, cfg)
+        rng = np.random.default_rng(args.seed)
+        gen = dataset.iter_batches(args.batch_size, rng=rng, chunk_size=args.chunk_size)
+        last_saved_iter = -1
+        reporter = console.ProgressReporter(
+            label="Training",
+            total=args.iters,
+            unit="iter",
+            interval_seconds=1.0,
+            component="train",
+        )
 
-    lib.plot.reset(args.output_dir)
-
-    # Create a single Saver outside the loop to avoid growing the TF graph.
-    model_saver = tf.train.Saver()
-    sess_config = compute.build_session_config(plan, cfg)
-    rng = np.random.default_rng(args.seed)
-    gen = inf_train_gen(lines, args.batch_size, charmap, rng=rng)
-    last_saved_iter = -1
-
-    with tf.Session(config=sess_config) as session:
-        session.run(tf.global_variables_initializer())
-
-        def generate_samples():
-            samples = session.run(graph["fake_inputs"])
-            token_indices = np.argmax(samples, axis=2)
-            return utils.decode_samples(token_indices, inv_charmap, strip_padding=False)
-
-        def save_checkpoint(step: int) -> None:
-            nonlocal last_saved_iter
-            ckpt_path = os.path.join(
-                args.output_dir, "checkpoints", f"checkpoint_{step}.ckpt"
+        console.task("Opening TensorFlow session...", component="train")
+        with tf.Session(config=sess_config) as session:
+            console.task("Initializing model variables...", component="train")
+            session.run(tf.global_variables_initializer())
+            console.ok(
+                "Variables initialized; starting training loop (first iteration warms up kernels).",
+                component="train",
             )
-            model_saver.save(session, ckpt_path)
-            last_saved_iter = step
 
-        iteration = 0
-        try:
-            for iteration in range(args.iters):
-                start_time = time.time()
+            def generate_samples():
+                samples = session.run(graph["fake_inputs"])
+                token_indices = np.argmax(samples, axis=2)
+                return utils.decode_samples(token_indices, inv_charmap, strip_padding=False)
 
-                # Train generator
-                if iteration > 0:
-                    session.run(graph["gen_train_op"])
+            def save_checkpoint(step: int) -> None:
+                nonlocal last_saved_iter
+                ckpt_path = os.path.join(
+                    args.output_dir, "checkpoints", f"checkpoint_{step}.ckpt"
+                )
+                console.task(
+                    f"Saving checkpoint at iteration {step:,} -> {ckpt_path}",
+                    component="ckpt",
+                )
+                model_saver.save(session, ckpt_path)
+                console.ok(f"Saved checkpoint_{step}.ckpt", component="ckpt")
+                last_saved_iter = step
 
-                # Train critic
-                disc_cost_val = 0.0
-                for _ in range(args.critic_iters):
-                    data_batch = next(gen)
-                    disc_cost_val, _ = session.run(
-                        [graph["disc_cost"], graph["disc_train_op"]],
-                        feed_dict={graph["real_inputs_discrete"]: data_batch},
+            iteration = 0
+            try:
+                for iteration in range(args.iters):
+                    start_time = time.time()
+
+                    # Train generator
+                    if iteration > 0:
+                        session.run(graph["gen_train_op"])
+
+                    # Train critic
+                    disc_cost_val = 0.0
+                    for _ in range(args.critic_iters):
+                        data_batch = next(gen)
+                        disc_cost_val, _ = session.run(
+                            [graph["disc_cost"], graph["disc_train_op"]],
+                            feed_dict={graph["real_inputs_discrete"]: data_batch},
+                        )
+
+                    if not np.isfinite(disc_cost_val):
+                        console.warn(
+                            f"Non-finite critic cost ({disc_cost_val}) at iteration {iteration}",
+                            component="train",
+                        )
+
+                    lib.plot.plot("time", time.time() - start_time)
+                    lib.plot.plot("train disc cost", float(disc_cost_val))
+                    reporter.maybe_report(
+                        iteration + 1,
+                        extra=f"disc_cost={disc_cost_val:.4f}",
+                        force=(iteration == 0),
                     )
 
-                if not np.isfinite(disc_cost_val):
-                    print(
-                        f"[warning] non-finite critic cost ({disc_cost_val}) "
-                        f"at iteration {iteration}"
-                    )
+                    if iteration % 100 == 0 and iteration > 0:
+                        console.info(
+                            f"Evaluating and saving samples at iteration {iteration:,}...",
+                            component="eval",
+                        )
+                        _log_iteration_samples(
+                            args, iteration, generate_samples, true_char_ngram_lms
+                        )
 
-                lib.plot.plot("time", time.time() - start_time)
-                lib.plot.plot("train disc cost", float(disc_cost_val))
+                    if iteration % args.save_every == 0 and iteration > 0:
+                        save_checkpoint(iteration)
 
-                if iteration % 100 == 0 and iteration > 0:
-                    _log_iteration_samples(
-                        args, iteration, generate_samples, true_char_ngram_lms
-                    )
+                    if iteration % 100 == 0:
+                        lib.plot.flush()
 
-                if iteration % args.save_every == 0 and iteration > 0:
-                    save_checkpoint(iteration)
+                    lib.plot.tick()
 
-                if iteration % 100 == 0:
-                    lib.plot.flush()
-
-                lib.plot.tick()
-
-            if last_saved_iter != args.iters:
-                save_checkpoint(args.iters)
-            lib.plot.flush()
-        except KeyboardInterrupt:
-            print(f"\nTraining interrupted at iteration {iteration}; flushing logs.")
-            lib.plot.flush()
+                if last_saved_iter != args.iters:
+                    save_checkpoint(args.iters)
+                lib.plot.flush()
+                console.ok(f"Training completed ({args.iters:,} iterations).", component="train")
+            except KeyboardInterrupt:
+                console.warn(
+                    f"Training interrupted at iteration {iteration:,}; flushing logs.",
+                    component="train",
+                )
+                lib.plot.flush()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    # Configure logging immediately so every startup step is visible on console and logfile.
     args = parse_args(argv)
-    train(args)
+    console.configure_from_args(args)
+    console.info("Starting PassGAN trainer...", component="train")
+    try:
+        train(args)
+    finally:
+        console.close_logger()
     return 0
 
 

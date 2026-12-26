@@ -24,10 +24,12 @@ This repository includes three pretrained models:
   - Strict CLI argument validation across `sample.py`, `train.py`, and `data/clean.py` (positive counts/dimensions, finite hyperparameters, missing/mismatched checkpoint `.meta`/`.index` files, output directory vs file checks, identical input/output protection).
   - Exact sample count generation in `sample.py` (no longer drops remainder when `--num-samples` is not divisible by `--batch-size`). Overwrite is now the default; pass `--append` to append.
   - Streaming line-by-line dataset loading with context managers, CRLF stripping, configurable encoding/error handling, no hardcoded `data/tempshf.txt` write, and atomic pickle writes for character maps and `log.pkl`.
+  - **Low-RAM training (`utils.py`, `train.py`)**: Two-pass streaming encoder (`EncodedDataset` / `prepare_training_dataset`) packs passwords as `uint8`/`uint16` arrays or disk-backed `.mmap` chunks (`--storage auto|memory|disk`), uses `int32` index permutations when `N < 2³¹`, stores only n-gram count tables in `NgramLanguageModel` (no raw sample tuple copies), and bounds JSD evaluation via Algorithm R reservoir sampling (`--jsd-sample-size`).
   - Guarded against division-by-zero and empty-model edge cases in `utils.NgramLanguageModel`, NaN gradients in WGAN-GP (`+ 1e-12` inside `sqrt`), non-finite critic cost warnings, circular parameter aliases, and infinite loops when dataset size `< batch_size`.
   - Moved `tf.train.Saver()` outside the training loop to avoid graph growth/memory leaks, added graceful `KeyboardInterrupt` log flushing, and saved a final checkpoint when training finishes.
   - Rewritten `data/clean.py` with `argparse`, configurable `--max-length` and `--allow-spaces`, fast ASCII decoding, and kept/skipped statistics.
-- **Unit Tests**: Added `tests/test_passgan.py`, `tests/test_compute.py`, and `tests/test_distributed.py` covering core logic, defensive validation, real pretrained charmap loading, compute device planning/batch splitting, live localhost multi-worker LAN coordination (sampling & training), and conditional TensorFlow integration tests.
+- **Unit Tests**: Added `tests/test_passgan.py`, `tests/test_compute.py`, `tests/test_distributed.py`, `tests/test_console.py`, and `tests/test_memory.py` covering core logic, defensive validation, real pretrained charmap loading, compute device planning/batch splitting, live localhost multi-worker LAN coordination (sampling & training), colorful logging/logfile stripping, low-RAM `uint8`/disk-backed `memmap` dataset streaming, and conditional TensorFlow integration tests.
+- **Colorful Console Status & Logfile Support (`console.py`)**: Thread-safe, timestamped, color-coded progress reporting (`TASK`, `INFO`, `PROG` with %, rate & ETA, `OK`, `WARN`, `ERROR`, `DEBUG`) across `sample.py`, `train.py`, `cluster.py`, `data/clean.py`, `utils.py`, `compute.py`, `distributed.py`, and `tflib/plot.py`, with `--log-file` (plain-text, ANSI-stripped, live-flushed), `--no-color` / `NO_COLOR`, and `--verbose`.
 - **Multi-Device & Multi-Computer LAN Acceleration (No Model Changes)**:
   - `compute.py`: Modular hardware detection, RAM budget warnings, GPU memory growth/fraction control, CPU thread tuning, weighted batch splitting, and multi-tower TF v1 graph builders preserving exact `models.py` variable names for `--device auto|cpu|gpu|multi-cpu|multi-gpu|all`.
   - `distributed.py`: Zero-pickle, length-prefixed binary tensor serialization (`pack_arrays` / `unpack_arrays` with dtype/shape/finiteness checks and optional zlib compression), optional constant-time Bearer token auth, fault-tolerant lease-based `ShardQueue` for LAN sampling, and exact weighted synchronous `GradientAggregator` for LAN training.
@@ -157,8 +159,31 @@ python3 train.py \
 | `--max-vocab-size` | `2048` | Maximum character vocabulary size (including `unk`) |
 | `--encoding` | `utf-8` | Text encoding for reading `--training-data` |
 | `--seed` | `None` | Optional random seed for reproducibility |
+| `--storage` | `auto` | Dataset storage: `memory` (compact `uint8`/`uint16` array), `disk` (streaming `memmap`), or `auto` |
+| `--cache-dir` | `<output-dir>/.cache` | Directory for temporary disk-backed `.mmap` dataset cache |
+| `--max-dataset-ram-mb` | `None` | RAM cap (MiB) for encoded dataset before `auto` switches to `disk` |
+| `--chunk-size` | `65536` | Rows read per sequential chunk in `disk` mode |
+| `--jsd-sample-size` | `200000` | Max reservoir sample size for baseline/reference JSD evaluation (`0` disables) |
+| `--keep-cache` | off | Keep the `.mmap` cache file after training finishes |
 
 If you train with a custom `--seq-length` or `--layer-dim`, pass the same values to `sample.py`.
+
+#### Low-RAM Training on Huge Dictionaries (Multi-GB Wordlists)
+
+`train.py` uses a two-pass encoder (`utils.prepare_training_dataset`) that eliminates Python `str` lists in RAM:
+
+- **Compact `memory` mode**: packs passwords into a single `uint8` (vocab ≤ 256) or `uint16` NumPy array (~10 bytes/password instead of ~70+ bytes/password as Python strings).
+- **Disk-backed `disk` mode**: streams encoded rows into a flat `.mmap` file and reads shuffled chunks of `--chunk-size` rows (~640 KiB per chunk), keeping Python RAM flat even on tens of gigabytes of passwords.
+- **`auto` mode (default)**: automatically selects `disk` when the encoded array would exceed 25% of available RAM (or `--max-dataset-ram-mb`).
+- **Lean JSD metrics**: `NgramLanguageModel` stores only count tables (not raw sample tuples) and evaluates baseline/reference JSD on a bounded reservoir sample (`--jsd-sample-size`).
+
+```bash
+python3 train.py \
+    -i huge_wordlist.txt -o output \
+    --storage disk --cache-dir /fast-ssd/passgan_cache \
+    --chunk-size 65536 --jsd-sample-size 100000 \
+    --batch-size 64
+```
 
 ## Multi-GPU, Multi-CPU, All Power (CPU+GPU), and LAN Cluster
 
@@ -276,15 +301,34 @@ Workers fetch versioned model weights and micro-batches over HTTP using raw litt
 
 > **LAN Security Note:** Run LAN mode on a trusted private network with `--lan-token` / `PASSGAN_LAN_TOKEN` set, or tunnel through SSH/VPN for untrusted networks.
 
+## Logging & Live Console Output
+
+All CLIs (`sample.py`, `train.py`, `cluster.py`, `data/clean.py`) report live, color-coded timestamps, startup/TensorFlow-import notices, file sizes in MiB, first-batch/first-iteration kernel warmup confirmations, `1.0s` progress updates with `%`, rates, and ETAs so long jobs never run silently:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--log-file PATH` | `None` | Append plain-text timestamped logs (ANSI codes stripped, flushed live for `tail -f`) |
+| `--no-color` | off | Disable ANSI console colors (also respects `NO_COLOR` env var) |
+| `--verbose` | off | Print extra `DEBUG` messages (e.g., shard assignments, weight syncs) |
+
+```bash
+python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
+    --device gpu --batch-size 4096 -n 10000000 -o gen_passwords.txt \
+    --log-file logs/sample.log
+
+python3 train.py -i data/train.txt -o output \
+    --storage auto --log-file logs/train.log
+```
+
 ## Running Unit Tests
 
-Tests use Python's standard `unittest` framework:
+Tests use Python's standard `unittest` framework (**53 tests** across `tests/test_passgan.py`, `tests/test_compute.py`, `tests/test_distributed.py`, `tests/test_console.py`, and `tests/test_memory.py`):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Tests cover dataset streaming/filtering, character map compatibility (including all included pretrained models), n-gram metrics edge cases, `data/clean.py`, `tflib` helpers/parameter aliasing/plotting fallback, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with auth and fault recovery, and CLI argument validation. When `tensorflow` is installed, the suite also runs end-to-end TensorFlow graph tests (`batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, and pretrained checkpoint restoration).
+Tests cover dataset streaming/filtering, low-RAM `uint8`/disk-backed `memmap` encoding and reservoir sampling, lean n-gram count tables, character map compatibility (including all included pretrained models), `data/clean.py`, `tflib` helpers/parameter aliasing/plotting fallback, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with auth and fault recovery, colorful logging and ANSI-stripped logfile output, and CLI argument validation. When `tensorflow` is installed, 4 conditional integration tests also verify `batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, and pretrained checkpoint restoration.
 
 ## Typical Hash-Cracking Workflow
 
@@ -294,6 +338,17 @@ Tests cover dataset streaming/filtering, character map compatibility (including 
 4. Apply rules to those wordlists.
 5. Generate PassGAN candidates, merge/deduplicate with the original wordlist, and run a straight attack.
 6. Continue with brute-force or mask attacks for remaining keyspace.
+
+## Ethical Use & Responsible Behavior
+
+PassGAN is provided strictly for **authorized security auditing**, defensive password-strength evaluation, and academic research. Do **not** generate or test password candidates against accounts, systems, or data without explicit prior written permission from the rightful owner. Always comply with applicable laws, privacy rights, and organizational policies.
+
+## Beta Testers & Reporting Bugs / Enhancements
+
+Beta testers are warmly welcome&mdash;especially across different NVIDIA GPUs, multi-GPU setups, high-core CPUs, huge multi-GB wordlists, and mixed LAN clusters.
+
+- Report bugs, crashes, or feature ideas via **[GitHub Issues](https://github.com/beta6/PassGAN/issues)**.
+- When opening an issue, please include the exact command used, OS/Python/TensorFlow versions, hardware summary (`python3 -c "import compute; print(compute.detect_hardware())"`), and the relevant excerpt from `--log-file` (without real leaked passwords or credentials).
 
 ## Attribution and License
 
