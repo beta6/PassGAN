@@ -30,6 +30,33 @@ def reset(new_output_dir: str = ".") -> None:
     output_dir = new_output_dir
 
 
+def load_state(new_output_dir: str, start_iter: int = 0) -> int:
+    """Restore existing ``log.pkl`` metric history so resumed runs keep continuous plots."""
+    reset(new_output_dir)
+    _iter[0] = max(0, int(start_iter))
+    log_path = os.path.join(new_output_dir, "log.pkl")
+    if not os.path.isfile(log_path):
+        return 0
+    try:
+        with open(log_path, "rb") as f:
+            data = pickle.load(f)
+    except Exception as exc:
+        console.warn(f"Could not restore {log_path} ({exc}); starting fresh plot history.", component="plot")
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    restored = 0
+    for name, vals in data.items():
+        if isinstance(vals, dict):
+            _since_beginning[str(name)] = {int(k): float(v) for k, v in vals.items()}
+            restored += len(vals)
+    console.ok(
+        f"Restored {len(_since_beginning)} metric series ({restored:,} points) from {log_path}",
+        component="plot",
+    )
+    return restored
+
+
 def tick() -> None:
     """Advance the global training iteration counter by one."""
     _iter[0] += 1

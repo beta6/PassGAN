@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import gc
+import json
 import os
 import pickle
 import random
@@ -540,6 +541,101 @@ class EncodedDataset:
         self.close()
 
 
+def _atomic_write_text(text: str, target_path: str) -> None:
+    """Write UTF-8 text atomically so interrupted runs never leave truncated metadata."""
+    directory = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".meta_", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+CACHE_MMAP_NAME = "dataset.mmap"
+CACHE_META_NAME = "dataset_meta.json"
+CACHE_SAMPLE_NAME = "sample_lines.txt"
+
+
+def load_dataset_cache(
+    cache_dir: str,
+    charmap_dir: Optional[str] = None,
+    max_length: Optional[int] = None,
+    keep_cache: bool = True,
+) -> EncodedDataset:
+    """Reload a persisted disk-backed ``EncodedDataset`` cache for resuming training."""
+    meta_path = os.path.join(cache_dir, CACHE_META_NAME)
+    mmap_path = os.path.join(cache_dir, CACHE_MMAP_NAME)
+    sample_path = os.path.join(cache_dir, CACHE_SAMPLE_NAME)
+    maps_dir = charmap_dir if charmap_dir is not None else cache_dir
+
+    if not os.path.isfile(meta_path):
+        raise FileNotFoundError(f"Dataset cache metadata not found: {meta_path}")
+    if not os.path.isfile(mmap_path):
+        raise FileNotFoundError(f"Dataset cache mmap file not found: {mmap_path}")
+
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupted dataset cache metadata {meta_path}: {exc}") from exc
+
+    try:
+        num_lines = int(meta["num_lines"])
+        seq_length = int(meta["seq_length"])
+        dtype_name = str(meta["dtype"])
+        dtype = np.dtype(dtype_name)
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid dataset cache metadata schema in {meta_path}: {exc}") from exc
+
+    if num_lines <= 0 or seq_length <= 0:
+        raise ValueError(
+            f"Invalid cached shape ({num_lines}, {seq_length}) in {meta_path}."
+        )
+    if max_length is not None and seq_length != max_length:
+        raise ValueError(
+            f"Cached dataset seq_length ({seq_length}) does not match requested --seq-length ({max_length})."
+        )
+
+    expected_bytes = num_lines * seq_length * dtype.itemsize
+    actual_bytes = os.path.getsize(mmap_path)
+    if actual_bytes != expected_bytes:
+        raise ValueError(
+            f"Dataset cache {mmap_path} size mismatch: got {actual_bytes} bytes, expected {expected_bytes}."
+        )
+
+    charmap, inv_charmap = load_charmaps(maps_dir)
+    if "vocab_size" in meta and int(meta["vocab_size"]) != len(inv_charmap):
+        raise ValueError(
+            f"Cached vocab_size ({meta['vocab_size']}) does not match charmap ({len(inv_charmap)})."
+        )
+
+    sample_lines: List[str] = []
+    if os.path.isfile(sample_path):
+        with open(sample_path, "r", encoding="utf-8", errors="replace") as f:
+            sample_lines = [line.rstrip("\r\n") for line in f if line.rstrip("\r\n")]
+
+    array = np.memmap(mmap_path, dtype=dtype, mode="r", shape=(num_lines, seq_length))
+    console.ok(
+        f"Reused cached dataset from {cache_dir} ({num_lines:,} rows, seq={seq_length}, "
+        f"dtype={dtype.name}, JSD sample={len(sample_lines):,})",
+        component="data",
+    )
+    return EncodedDataset(
+        data=array,
+        charmap=charmap,
+        inv_charmap=inv_charmap,
+        sample_lines=sample_lines,
+        storage="disk",
+        cache_path=mmap_path,
+        keep_cache=keep_cache,
+    )
+
+
 def prepare_training_dataset(
     path: str,
     max_length: int,
@@ -554,12 +650,15 @@ def prepare_training_dataset(
     write_chunk_rows: int = 65536,
     seed: Optional[int] = None,
     keep_cache: bool = False,
+    persistent_cache: bool = False,
 ) -> EncodedDataset:
     """Build a memory-efficient ``EncodedDataset`` via two streaming passes over ``path``.
 
     Pass 1 counts valid lines, builds character frequencies, and captures a bounded
     reservoir sample for JSD evaluation. Pass 2 encodes padded lines directly into a
     compact ``uint8``/``uint16`` NumPy array (``memory``) or disk ``memmap`` (``disk``).
+    When ``persistent_cache=True`` (used by ``train.py`` for resumable runs), metadata
+    and ``sample_lines.txt`` are saved alongside ``dataset.mmap`` in ``cache_dir``.
     """
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Training data file not found: {path}")
@@ -656,10 +755,14 @@ def prepare_training_dataset(
     if chosen_storage == "disk":
         target_dir = cache_dir if cache_dir is not None else tempfile.gettempdir()
         os.makedirs(target_dir, exist_ok=True)
-        fd, cache_path = tempfile.mkstemp(
-            prefix="passgan_encoded_", suffix=".mmap", dir=target_dir
-        )
-        os.close(fd)
+        if persistent_cache:
+            # Deterministic filename lets future --resume runs reuse the cache directly.
+            cache_path = os.path.join(target_dir, CACHE_MMAP_NAME)
+        else:
+            fd, cache_path = tempfile.mkstemp(
+                prefix="passgan_encoded_", suffix=".mmap", dir=target_dir
+            )
+            os.close(fd)
         console.info(f"Creating disk-backed memmap cache: {cache_path}", component="data")
         array: np.ndarray = np.memmap(
             cache_path, dtype=dtype, mode="w+", shape=(valid, max_length)
@@ -712,6 +815,31 @@ def prepare_training_dataset(
 
     if isinstance(array, np.memmap):
         array.flush()
+
+    if persistent_cache and cache_dir is not None:
+        os.makedirs(cache_dir, exist_ok=True)
+        if chosen_storage != "disk":
+            cache_path = os.path.join(cache_dir, CACHE_MMAP_NAME)
+            array.tofile(cache_path)
+        meta = {
+            "num_lines": int(written),
+            "seq_length": int(max_length),
+            "dtype": dtype.name,
+            "vocab_size": int(vocab_size),
+            "max_vocab_size": int(max_vocab_size),
+            "encoding": encoding,
+            "source_path": os.path.abspath(path),
+            "source_size": int(file_size),
+        }
+        _atomic_write_text(
+            json.dumps(meta, indent=2), os.path.join(cache_dir, CACHE_META_NAME)
+        )
+        if reservoir:
+            _atomic_write_text(
+                "\n".join(reservoir) + "\n",
+                os.path.join(cache_dir, CACHE_SAMPLE_NAME),
+            )
+        console.info(f"Saved resumable dataset cache to {cache_dir}", component="data")
 
     del counts, write_buf
     gc.collect()
