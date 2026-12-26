@@ -164,9 +164,30 @@ python3 train.py \
 | `--max-dataset-ram-mb` | `None` | RAM cap (MiB) for encoded dataset before `auto` switches to `disk` |
 | `--chunk-size` | `65536` | Rows read per sequential chunk in `disk` mode |
 | `--jsd-sample-size` | `200000` | Max reservoir sample size for baseline/reference JSD evaluation (`0` disables) |
-| `--keep-cache` | off | Keep the `.mmap` cache file after training finishes |
+| `--keep-cache` | default on | Keep the `.mmap` dataset cache on disk for later `--resume` runs |
+| `--delete-cache` | off | Delete the persisted dataset cache when training finishes |
+| `--rebuild-cache` | off | Rebuild the disk dataset cache from `--training-data` even if one exists |
+| `--resume` | off | Resume from the latest checkpoint and `training_state.json` in `--output-dir` |
+| `--resume-from PATH` | `None` | Resume from an explicit checkpoint prefix (without `.meta`) |
 
 If you train with a custom `--seq-length` or `--layer-dim`, pass the same values to `sample.py`.
+
+#### Resuming Interrupted Training (`--resume`)
+
+`train.py` keeps everything needed on disk in `--output-dir` by default (pass `--delete-cache` only if you want to remove the encoded cache after finishing):
+
+- `checkpoints/checkpoint_<step>.ckpt.*` — model weights (also saved automatically on `Ctrl+C`!)
+- `training_state.json` — current step, hyperparameters, vocab size, RNG state, and cache path
+- `.cache/dataset.mmap`, `.cache/dataset_meta.json`, `.cache/sample_lines.txt` — persistent encoded dataset and bounded JSD reservoir sample (so resuming skips re-scanning multi-GB wordlists and even works if the raw wordlist was moved!)
+- `charmap.pickle`, `inv_charmap.pickle`, and `log.pkl` — restored seamlessly so plots continue across runs
+
+```bash
+# Resume from the latest checkpoint and cached dataset (works for local and --lan-coordinator)
+python3 train.py -o output --resume --iters 200000
+
+# Resume from a specific checkpoint prefix
+python3 train.py -o output --resume-from output/checkpoints/checkpoint_50000.ckpt --iters 200000
+```
 
 #### Low-RAM Training on Huge Dictionaries (Multi-GB Wordlists)
 
@@ -322,13 +343,13 @@ python3 train.py -i data/train.txt -o output \
 
 ## Running Unit Tests
 
-Tests use Python's standard `unittest` framework (**53 tests** across `tests/test_passgan.py`, `tests/test_compute.py`, `tests/test_distributed.py`, `tests/test_console.py`, and `tests/test_memory.py`):
+Tests use Python's standard `unittest` framework (**73 tests** across `tests/test_passgan.py`, `tests/test_compute.py`, `tests/test_distributed.py`, `tests/test_console.py`, `tests/test_memory.py`, `tests/test_edge_cases.py`, and `tests/test_resume.py`):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Tests cover dataset streaming/filtering, low-RAM `uint8`/disk-backed `memmap` encoding and reservoir sampling, lean n-gram count tables, character map compatibility (including all included pretrained models), `data/clean.py`, `tflib` helpers/parameter aliasing/plotting fallback, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with auth and fault recovery, colorful logging and ANSI-stripped logfile output, and CLI argument validation. When `tensorflow` is installed, 4 conditional integration tests also verify `batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, and pretrained checkpoint restoration.
+Tests cover dataset streaming/filtering, low-RAM `uint8`/disk-backed `memmap` encoding and reservoir sampling, persistent cache reload and `--resume` / `training_state.json` validation, lean n-gram count tables, character map compatibility (including all included pretrained models), `data/clean.py`, `tflib` helpers/parameter aliasing/plot state resume, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with auth and fault recovery, colorful logging and ANSI-stripped logfile output, and CLI argument validation. When `tensorflow` is installed, 5 conditional integration tests also verify `batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, pretrained checkpoint restoration, and end-to-end training resume.
 
 ## Typical Hash-Cracking Workflow
 

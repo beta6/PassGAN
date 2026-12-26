@@ -803,11 +803,13 @@ class SamplingWorkerClient:
 class GradientAggregator:
     """Exact weighted accumulator for synchronous data-parallel gradient steps."""
 
-    def __init__(self, min_submissions: int = 1):
+    def __init__(self, min_submissions: int = 1, start_step: int = 0):
         if min_submissions <= 0:
             raise ValueError(f"min_submissions must be positive (got {min_submissions}).")
+        if start_step < 0:
+            raise ValueError(f"start_step must be >= 0 (got {start_step}).")
         self.min_submissions = min_submissions
-        self._step = 0
+        self._step = int(start_step)
         self._lock = threading.Lock()
         self._submissions: Dict[str, Tuple[int, float, List[Tuple[str, np.ndarray]]]] = {}
 
@@ -899,11 +901,14 @@ class TrainingCoordinatorServer:
         port: int = DEFAULT_LAN_PORT,
         auth_token: Optional[str] = None,
         max_payload_bytes: int = DEFAULT_MAX_TENSOR_BYTES,
+        start_step: int = 0,
     ):
         if total_iters <= 0:
             raise ValueError(f"total_iters must be positive (got {total_iters}).")
         if min_workers <= 0:
             raise ValueError(f"min_workers must be positive (got {min_workers}).")
+        if start_step < 0:
+            raise ValueError(f"start_step must be >= 0 (got {start_step}).")
 
         self.job_id = uuid.uuid4().hex
         self.config = dict(config)
@@ -914,7 +919,9 @@ class TrainingCoordinatorServer:
         self._batch_provider = batch_provider
         self._get_weights = get_weights
         self._apply_step = apply_step
-        self._aggregator = GradientAggregator(min_submissions=min_workers)
+        self._aggregator = GradientAggregator(
+            min_submissions=min_workers, start_step=start_step
+        )
         self._state_lock = threading.Lock()
         self._model_version = 1
         self._cached_weights_frame: Optional[bytes] = None
