@@ -183,10 +183,10 @@ If you train with a custom `--seq-length` or `--layer-dim`, pass the same values
 
 ```bash
 # Resume from the latest checkpoint and cached dataset (works for local and --lan-coordinator)
-python3 train.py -o output --resume --iters 200000 # <-- Add to previous commandline parameters to continue previous trainig ok  , adjust --batch-size to modify computing power for current resources if needed, but resume from first checkpoit saved to avoid model inestability
+python3 train.py -o output --resume --iters 200000 # <-- Add to previous commandline parameters to continue previous trainig ok  , adjust --batch-size to modify computing power for current resources if needed, but resume from first checkpoit saved to avoid model inestability, or better start from zero with new batch size
 
 # Resume from a specific checkpoint prefix
-python3 train.py -o output --resume-from output/checkpoints/checkpoint_50000.ckpt --iters 200000  # <-- Add to previous commandline parameters to continue previous trainig ok  , adjust --batch-size to modify computing power for current resources if needed, but resume from first checkpoit saved to avoid model inestability
+python3 train.py -o output --resume-from output/checkpoints/checkpoint_50000.ckpt --iters 200000  # <-- Add to previous commandline parameters to continue previous trainig ok  , adjust --batch-size to modify computing power for current resources if needed, but resume from first checkpoit saved to avoid model inestability, or better, start from zero with new batch size
 ```
 
 #### Low-RAM Training on Huge Dictionaries (Multi-GB Wordlists)
