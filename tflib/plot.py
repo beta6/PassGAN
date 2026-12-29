@@ -106,32 +106,38 @@ def _atomic_pickle_dump(data: dict, target_path: str) -> None:
         raise
 
 
-def flush() -> None:
-    """Print averaged metrics since the last flush, save plots, and persist log.pkl."""
+def flush(save_images: bool = True) -> None:
+    """Print averaged metrics since the last flush, optionally save JPEGs, and persist log.pkl."""
     os.makedirs(output_dir, exist_ok=True)
-    plt = _get_pyplot() if _since_last_flush else None
+    plt = _get_pyplot() if (save_images and _since_last_flush) else None
     prints = []
+    fig = None
+    ax = None
 
-    for name, vals in _since_last_flush.items():
-        if not vals:
-            continue
-        mean_val = float(np.mean(list(vals.values())))
-        prints.append(f"{name}\t{mean_val}")
-        _since_beginning[name].update(vals)
+    try:
+        for name, vals in _since_last_flush.items():
+            if not vals:
+                continue
+            mean_val = float(np.mean(list(vals.values())))
+            prints.append(f"{name}\t{mean_val}")
+            _since_beginning[name].update(vals)
 
-        if plt is not None:
-            x_vals = np.sort(list(_since_beginning[name].keys()))
-            y_vals = [_since_beginning[name][int(x)] for x in x_vals]
-
-            fig, ax = plt.subplots()
-            try:
+            if plt is not None:
+                x_vals = np.sort(list(_since_beginning[name].keys()))
+                y_vals = [_since_beginning[name][int(x)] for x in x_vals]
+                # Reuse a single Figure across all metrics to avoid repeated allocation overhead.
+                if fig is None or ax is None:
+                    fig, ax = plt.subplots()
+                else:
+                    ax.clear()
                 ax.plot(x_vals, y_vals)
                 ax.set_xlabel("iteration")
                 ax.set_ylabel(name)
                 safe_name = name.replace(" ", "_").replace(os.sep, "_")
                 fig.savefig(os.path.join(output_dir, f"{safe_name}.jpg"))
-            finally:
-                plt.close(fig)
+    finally:
+        if plt is not None and fig is not None:
+            plt.close(fig)
 
     console.prog(f"iter {_iter[0]} | " + " | ".join(prints), component="metrics")
     _since_last_flush.clear()

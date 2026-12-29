@@ -67,7 +67,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=int,
         default=64,
         dest="batch_size",
-        help="Batch size per generation step (default: 64).",
+        help="Batch size per generation step (default: 64; use --auto-batch-size to tune to hardware).",
+    )
+    parser.add_argument(
+        "--auto-batch-size",
+        action="store_true",
+        dest="auto_batch_size",
+        help="Detect GPU VRAM / RAM at startup and auto-select the largest safe power-of-two batch size.",
     )
     parser.add_argument(
         "--seq-length",
@@ -269,7 +275,12 @@ def _prepare_session_and_graph(
     tf.reset_default_graph()
 
     fake_inputs = compute.build_multi_device_sample_graph(
-        args.batch_size, args.seq_length, args.layer_dim, vocab_size, plan
+        args.batch_size,
+        args.seq_length,
+        args.layer_dim,
+        vocab_size,
+        plan,
+        fast_gpu_conv=cfg.fast_gpu_conv,
     )
     gen_params = lib.params_with_name("Generator")
     saver = tf.train.Saver(var_list=gen_params)
@@ -294,6 +305,7 @@ def _generate_lan_coordinator(args: argparse.Namespace, charmap, inv_charmap) ->
         auth_token=args.lan_token,
         append=args.append,
         base_seed=args.seed,
+        adaptive_shards=bool(getattr(args, "lan_adaptive_shards", False)),
     ) as coord:
         start = time.time()
         console.get_logger().banner(
@@ -381,10 +393,22 @@ def generate(args: argparse.Namespace) -> int:
     console.task(f"Loading character maps from {args.input_dir}...", component="sample")
     charmap, inv_charmap = getmaps(args)
 
+    cfg = compute.compute_config_from_args(args)
+    if getattr(args, "auto_batch_size", False):
+        hw = compute.detect_hardware()
+        plan_preview = compute.resolve_devices(cfg, hardware=hw)
+        args.batch_size = compute.auto_select_batch_size(
+            plan=plan_preview,
+            hardware=hw,
+            seq_length=args.seq_length,
+            layer_dim=args.layer_dim,
+            vocab_size=len(charmap),
+            training=False,
+            gpu_memory_fraction=cfg.gpu_memory_fraction,
+            max_dataset_rows=args.num_samples,
+        )
     if getattr(args, "lan_coordinator", False):
         return _generate_lan_coordinator(args, charmap, inv_charmap)
-
-    cfg = compute.compute_config_from_args(args)
     output_dir = os.path.dirname(os.path.abspath(args.output))
     os.makedirs(output_dir, exist_ok=True)
     mode = "a" if args.append else "w"

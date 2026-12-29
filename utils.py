@@ -7,8 +7,10 @@ import gc
 import json
 import os
 import pickle
+import queue
 import random
 import tempfile
+import threading
 from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -481,13 +483,21 @@ class EncodedDataset:
         n = self.num_lines
 
         if self.storage == "memory":
-            # Permute compact indices instead of duplicating the dataset matrix.
+            # Gather contiguous super-batches in int32 and slice sequentially to avoid
+            # per-batch fancy indexing and dtype-cast overhead on every critic step.
             idx_dtype = np.int32 if n < (1 << 31) else np.int64
+            super_batches = 256
+            super_rows = max(batch_size, batch_size * super_batches)
             while True:
                 indices = generator.permutation(n).astype(idx_dtype, copy=False)
-                for start in range(0, n - batch_size + 1, batch_size):
-                    batch_idx = indices[start : start + batch_size]
-                    yield self.data[batch_idx].astype(np.int32, copy=False)
+                limit = (n // batch_size) * batch_size
+                for block_start in range(0, limit, super_rows):
+                    block_end = min(block_start + super_rows, limit)
+                    block = self.data[indices[block_start:block_end]].astype(
+                        np.int32, copy=False
+                    )
+                    for offset in range(0, len(block) - batch_size + 1, batch_size):
+                        yield block[offset : offset + batch_size]
         else:
             # Disk mode: iterate shuffled chunks so I/O stays sequential and RAM stays O(chunk_size).
             effective_chunk = max(batch_size, int(chunk_size))
@@ -535,6 +545,73 @@ class EncodedDataset:
                 pass
 
     def __enter__(self) -> "EncodedDataset":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+_PREFETCH_END = object()
+
+
+class PrefetchIterator:
+    """Overlap CPU/disk batch preparation with GPU execution using a bounded queue."""
+
+    def __init__(self, source: Iterator[np.ndarray], maxsize: int = 64):
+        if maxsize <= 0:
+            raise ValueError(f"maxsize must be positive (got {maxsize}).")
+        self._source = source
+        self._queue: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._stop = threading.Event()
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(
+            target=self._produce, name="passgan-prefetch", daemon=True
+        )
+        self._thread.start()
+
+    def _put(self, item: object) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _produce(self) -> None:
+        try:
+            for batch in self._source:
+                if self._stop.is_set():
+                    break
+                if not self._put(batch):
+                    break
+        except BaseException as exc:  # pragma: no cover - verified via test
+            self._error = exc
+        finally:
+            self._put(_PREFETCH_END)
+
+    def __iter__(self) -> "PrefetchIterator":
+        return self
+
+    def __next__(self) -> np.ndarray:
+        item = self._queue.get()
+        if item is _PREFETCH_END:
+            if self._error is not None:
+                raise self._error
+            raise StopIteration
+        return item  # type: ignore[return-value]
+
+    def close(self) -> None:
+        """Stop the background producer thread cleanly."""
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> "PrefetchIterator":
         return self
 
     def __exit__(self, *_exc) -> None:

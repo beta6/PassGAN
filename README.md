@@ -28,7 +28,7 @@ This repository includes three pretrained models:
   - Guarded against division-by-zero and empty-model edge cases in `utils.NgramLanguageModel`, NaN gradients in WGAN-GP (`+ 1e-12` inside `sqrt`), non-finite critic cost warnings, circular parameter aliases, and infinite loops when dataset size `< batch_size`.
   - Moved `tf.train.Saver()` outside the training loop to avoid graph growth/memory leaks, added graceful `KeyboardInterrupt` log flushing, and saved a final checkpoint when training finishes.
   - Rewritten `data/clean.py` with `argparse`, configurable `--max-length` and `--allow-spaces`, fast ASCII decoding, and kept/skipped statistics.
-- **Unit Tests**: Added `tests/test_passgan.py`, `tests/test_compute.py`, `tests/test_distributed.py`, `tests/test_console.py`, and `tests/test_memory.py` covering core logic, defensive validation, real pretrained charmap loading, compute device planning/batch splitting, live localhost multi-worker LAN coordination (sampling & training), colorful logging/logfile stripping, low-RAM `uint8`/disk-backed `memmap` dataset streaming, and conditional TensorFlow integration tests.
+- **Unit Tests**: Added `tests/test_passgan.py`, `tests/test_compute.py`, `tests/test_distributed.py`, `tests/test_console.py`, `tests/test_memory.py`, `tests/test_edge_cases.py`, `tests/test_resume.py`, `tests/test_autotune_and_params.py`, and `tests/test_speed_opts.py` (**86 tests total**).
 - **Colorful Console Status & Logfile Support (`console.py`)**: Thread-safe, timestamped, color-coded progress reporting (`TASK`, `INFO`, `PROG` with %, rate & ETA, `OK`, `WARN`, `ERROR`, `DEBUG`) across `sample.py`, `train.py`, `cluster.py`, `data/clean.py`, `utils.py`, `compute.py`, `distributed.py`, and `tflib/plot.py`, with `--log-file` (plain-text, ANSI-stripped, live-flushed), `--no-color` / `NO_COLOR`, and `--verbose`.
 - **Multi-Device & Multi-Computer LAN Acceleration (No Model Changes)**:
   - `compute.py`: Modular hardware detection, RAM budget warnings, GPU memory growth/fraction control, CPU thread tuning, weighted batch splitting, and multi-tower TF v1 graph builders preserving exact `models.py` variable names for `--device auto|cpu|gpu|multi-cpu|multi-gpu|all`.
@@ -177,16 +177,20 @@ If you train with a custom `--seq-length` or `--layer-dim`, pass the same values
 `train.py` keeps everything needed on disk in `--output-dir` by default (pass `--delete-cache` only if you want to remove the encoded cache after finishing):
 
 - `checkpoints/checkpoint_<step>.ckpt.*` — model weights (also saved automatically on `Ctrl+C`!)
+- `run_params.txt` — human-readable `key=value` execution parameters, **automatically reloaded on `--resume`** (any explicit CLI flag overrides the saved value)
 - `training_state.json` — current step, hyperparameters, vocab size, RNG state, and cache path
 - `.cache/dataset.mmap`, `.cache/dataset_meta.json`, `.cache/sample_lines.txt` — persistent encoded dataset and bounded JSD reservoir sample (so resuming skips re-scanning multi-GB wordlists and even works if the raw wordlist was moved!)
 - `charmap.pickle`, `inv_charmap.pickle`, and `log.pkl` — restored seamlessly so plots continue across runs
 
 ```bash
-# Resume from the latest checkpoint and cached dataset (works for local and --lan-coordinator)
-python3 train.py -o output --resume --iters 200000 # <-- Add to previous commandline parameters to continue previous trainig ok  , adjust --batch-size to modify computing power for current resources if needed, but resume from first checkpoit saved to avoid model inestability, or better start from zero with new batch size
+# Resume cleanly using saved run_params.txt and cached dataset (works for local and --lan-coordinator)
+python3 train.py -o output --resume
+
+# Resume and override specific flags (e.g. extend iterations; prefer starting fresh if changing --batch-size)
+python3 train.py -o output --resume --iters 400000
 
 # Resume from a specific checkpoint prefix
-python3 train.py -o output --resume-from output/checkpoints/checkpoint_50000.ckpt --iters 200000  # <-- Add to previous commandline parameters to continue previous trainig ok  , adjust --batch-size to modify computing power for current resources if needed, but resume from first checkpoit saved to avoid model inestability, or better, start from zero with new batch size
+python3 train.py -o output --resume-from output/checkpoints/checkpoint_50000.ckpt
 ```
 
 #### Low-RAM Training on Huge Dictionaries (Multi-GB Wordlists)
@@ -208,12 +212,21 @@ python3 train.py \
 
 ## Multi-GPU, Multi-CPU, All Power (CPU+GPU), and LAN Cluster
 
-All acceleration modes keep `models.py` and checkpoint variable names unchanged.
+All acceleration modes keep `models.py` and default training parameters unchanged. For a complete user-oriented performance and convergence playbook, see **[TUNING.md](TUNING.md)**.
 
 ### Compute Device Flags (`sample.py`, `train.py`, `cluster.py`)
 
 | Flag | Default | Description |
 | --- | --- | --- |
+| `--auto-batch-size` | off | Detect local GPU VRAM (`nvidia-smi`) & RAM and auto-pick the largest safe power-of-two batch size |
+| `--xla` | off | Enable TensorFlow XLA JIT compilation (`global_jit_level=ON_1`) |
+| `--no-fast-conv` | off | Disable native `NCW` Conv1D layout on GPU towers (fallback to `NWC` transposes) |
+| `--eval-every` | `100` | (`train.py`) Run sample/JSD eval every N iterations (raise to `1000+` for much faster training) |
+| `--plot-every` | `100` | (`train.py`) Flush `log.pkl`/plots every N iterations |
+| `--no-plots` | off | (`train.py`) Skip Matplotlib JPEG generation (keeps `log.pkl` & live metrics) |
+| `--no-prefetch` | off | (`train.py`) Disable background batch prefetch thread |
+| `--lan-adaptive-shards` | off | Dynamically scale LAN sampling shard sizes to worker throughput (prevents stragglers) |
+| `--lan-compress` | off | Zlib-compress LAN training weight/gradient frames (helps slow Wi-Fi / 100 Mbps links) |
 | `--device` | `auto` | `auto`, `cpu`, `gpu`, `multi-cpu`, `multi-gpu`, or `all` (GPUs + CPU together) |
 | `--num-gpus` | all detected | Cap number of GPUs used |
 | `--num-cpus` | auto | Logical CPU tower count for `multi-cpu` or `all` |
@@ -343,13 +356,13 @@ python3 train.py -i data/train.txt -o output \
 
 ## Running Unit Tests
 
-Tests use Python's standard `unittest` framework (**73 tests** across `tests/test_passgan.py`, `tests/test_compute.py`, `tests/test_distributed.py`, `tests/test_console.py`, `tests/test_memory.py`, `tests/test_edge_cases.py`, and `tests/test_resume.py`):
+Tests use Python's standard `unittest` framework (**86 tests** across 9 modules under `tests/`):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Tests cover dataset streaming/filtering, low-RAM `uint8`/disk-backed `memmap` encoding and reservoir sampling, persistent cache reload and `--resume` / `training_state.json` validation, lean n-gram count tables, character map compatibility (including all included pretrained models), `data/clean.py`, `tflib` helpers/parameter aliasing/plot state resume, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with auth and fault recovery, colorful logging and ANSI-stripped logfile output, and CLI argument validation. When `tensorflow` is installed, 5 conditional integration tests also verify `batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, pretrained checkpoint restoration, and end-to-end training resume.
+Tests cover dataset streaming/filtering, low-RAM `uint8`/disk-backed `memmap` encoding and reservoir sampling, persistent cache reload and `--resume` / `run_params.txt` / `training_state.json` validation, `nvidia-smi` VRAM parsing and `--auto-batch-size` tuning, lean n-gram count tables, character map compatibility (including all included pretrained models), `data/clean.py`, `tflib` helpers/parameter aliasing/plot state resume, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with adaptive shard sizing, payload compression, auth, and fault recovery, colorful logging and ANSI-stripped logfile output, and CLI argument validation. When `tensorflow` is installed, 5 conditional integration tests also verify `batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, pretrained checkpoint restoration, and end-to-end training resume.
 
 ## Typical Hash-Cracking Workflow
 
