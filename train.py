@@ -28,7 +28,147 @@ import tflib.plot
 import utils
 
 TRAINING_STATE_NAME = "training_state.json"
+RUN_PARAMS_NAME = "run_params.txt"
 _CKPT_STEP_RE = re.compile(r"(?:checkpoint_)?(\d+)\.ckpt$")
+
+# Keys persisted in human-readable run_params.txt (type converters used when loading).
+_RUN_PARAM_TYPES: Dict[str, type] = {
+    "training_data": str,
+    "output_dir": str,
+    "save_every": int,
+    "iters": int,
+    "batch_size": int,
+    "seq_length": int,
+    "layer_dim": int,
+    "critic_iters": int,
+    "lamb": float,
+    "learning_rate": float,
+    "max_vocab_size": int,
+    "encoding": str,
+    "seed": int,
+    "storage": str,
+    "cache_dir": str,
+    "max_dataset_ram_mb": float,
+    "chunk_size": int,
+    "jsd_sample_size": int,
+    "device": str,
+    "num_gpus": int,
+    "num_cpus": int,
+    "cpu_threads": int,
+    "inter_op_threads": int,
+    "gpu_weight": float,
+    "cpu_weight": float,
+    "no_gpu_memory_growth": bool,
+    "gpu_memory_fraction": float,
+    "auto_batch_size": bool,
+    "lan_compress": bool,
+    "fast_gpu_conv": bool,
+    "no_fast_conv": bool,
+    "xla": bool,
+    "eval_every": int,
+    "plot_every": int,
+    "no_plots": bool,
+    "no_prefetch": bool,
+    "no_resident_gpu": bool,
+}
+
+
+def _format_param_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _parse_param_value(key: str, raw: str) -> Any:
+    target_type = _RUN_PARAM_TYPES.get(key, str)
+    stripped = raw.strip()
+    if stripped == "":
+        return None
+    if target_type is bool:
+        lower = stripped.lower()
+        if lower in ("true", "1", "yes", "on"):
+            return True
+        if lower in ("false", "0", "no", "off"):
+            return False
+        raise ValueError(f"Invalid boolean value {raw!r} for {key!r}.")
+    return target_type(stripped)
+
+
+def save_run_params(output_dir: str, args: argparse.Namespace) -> str:
+    """Save effective training execution parameters to plain-text ``run_params.txt``."""
+    os.makedirs(output_dir, exist_ok=True)
+    target = os.path.join(output_dir, RUN_PARAMS_NAME)
+    lines = [
+        "# PassGAN training parameters (auto-loaded on --resume; explicit CLI flags override)",
+        f"# Saved: {datetime.datetime.now(datetime.timezone.utc).isoformat()}",
+    ]
+    for key in _RUN_PARAM_TYPES:
+        val = getattr(args, key, None)
+        lines.append(f"{key}={_format_param_value(val)}")
+    utils._atomic_write_text("\n".join(lines) + "\n", target)
+    console.info(f"Saved execution parameters to {target}", component="train")
+    return target
+
+
+def load_run_params(output_dir: str) -> Dict[str, Any]:
+    """Load plain-text ``run_params.txt`` from ``output_dir`` into typed Python values."""
+    path = os.path.join(output_dir, RUN_PARAMS_NAME)
+    if not os.path.isfile(path):
+        return {}
+    params: Dict[str, Any] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                raise ValueError(f"Malformed line {line_no} in {path}: {raw_line.rstrip()!r}")
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if key not in _RUN_PARAM_TYPES:
+                continue
+            params[key] = _parse_param_value(key, val)
+    return params
+
+
+def _detect_explicit_dests(
+    parser: argparse.ArgumentParser, argv: Optional[Sequence[str]]
+) -> set[str]:
+    """Determine which argparse destinations were explicitly supplied on the CLI."""
+    import sys
+
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    opt_to_dest: Dict[str, str] = {}
+    for action in parser._actions:
+        for opt in action.option_strings:
+            opt_to_dest[opt] = action.dest
+    explicit: set[str] = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            flag = tok.split("=", 1)[0]
+            if flag in opt_to_dest:
+                explicit.add(opt_to_dest[flag])
+    return explicit
+
+
+def _apply_saved_params(
+    args: argparse.Namespace, saved: Dict[str, Any], explicit_dests: set[str]
+) -> list[str]:
+    """Fill non-overridden CLI arguments from saved ``run_params.txt`` values."""
+    restored_keys: list[str] = []
+    # Never overwrite the target output_dir or resume flags from file.
+    skip = {"output_dir"}
+    for key, val in saved.items():
+        if key in skip or key in explicit_dests:
+            continue
+        if hasattr(args, key):
+            setattr(args, key, val)
+            restored_keys.append(key)
+    return restored_keys
 
 
 def parse_checkpoint_step(checkpoint_path: str) -> Optional[int]:
@@ -193,7 +333,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=int,
         default=64,
         dest="batch_size",
-        help="Batch size (default: 64).",
+        help="Batch size (default: 64; use --auto-batch-size to tune to local hardware).",
+    )
+    parser.add_argument(
+        "--auto-batch-size",
+        action="store_true",
+        dest="auto_batch_size",
+        help="Detect GPU VRAM / RAM at startup and auto-select the largest safe power-of-two batch size.",
     )
     parser.add_argument(
         "--seq-length",
@@ -319,11 +465,46 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Resume training from an explicit checkpoint prefix (without .meta).",
     )
 
+    speed_group = parser.add_argument_group("training speed optimizations")
+    speed_group.add_argument(
+        "--eval-every",
+        type=int,
+        default=100,
+        dest="eval_every",
+        help="Generate evaluation samples & compute JSD every N iterations (default: 100; raise to 1000+ for faster training).",
+    )
+    speed_group.add_argument(
+        "--plot-every",
+        type=int,
+        default=100,
+        dest="plot_every",
+        help="Flush metrics/log.pkl (and JPEG plots) every N iterations (default: 100).",
+    )
+    speed_group.add_argument(
+        "--no-plots",
+        action="store_true",
+        dest="no_plots",
+        help="Skip rendering Matplotlib JPEG charts during training (keeps log.pkl & console metrics).",
+    )
+    speed_group.add_argument(
+        "--no-prefetch",
+        action="store_true",
+        dest="no_prefetch",
+        help="Disable background thread batch prefetching.",
+    )
+    speed_group.add_argument(
+        "--no-resident-gpu",
+        action="store_true",
+        dest="no_resident_gpu",
+        help="Disable placing compact datasets (<=256 MiB) directly into GPU VRAM.",
+    )
+
     compute.add_compute_args(parser)
     distributed.add_lan_coordinator_args(parser, include_training=True)
     console.add_log_args(parser)
 
     args = parser.parse_args(argv)
+    explicit_dests = _detect_explicit_dests(parser, argv)
 
     if args.resume and args.resume_from:
         parser.error("Use either --resume or --resume-from, not both.")
@@ -331,6 +512,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error("Use either --keep-cache or --delete-cache, not both.")
 
     is_resuming = bool(args.resume or args.resume_from)
+    if is_resuming and os.path.isdir(args.output_dir):
+        try:
+            saved_params = load_run_params(args.output_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
+        # Fall back to training_state.json when resuming an older run without run_params.txt.
+        if not saved_params:
+            try:
+                old_state = load_training_state(args.output_dir) or {}
+            except ValueError as exc:
+                parser.error(str(exc))
+            saved_params = {k: old_state[k] for k in _RUN_PARAM_TYPES if k in old_state}
+        restored = _apply_saved_params(args, saved_params, explicit_dests)
+        if restored:
+            args._restored_param_keys = restored  # type: ignore[attr-defined]
+        else:
+            args._restored_param_keys = []  # type: ignore[attr-defined]
+    else:
+        args._restored_param_keys = []  # type: ignore[attr-defined]
+
     effective_cache_dir = args.cache_dir or os.path.join(args.output_dir, ".cache")
     has_cached_dataset = (
         os.path.isfile(os.path.join(effective_cache_dir, utils.CACHE_META_NAME))
@@ -386,6 +587,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         not math.isfinite(args.max_dataset_ram_mb) or args.max_dataset_ram_mb <= 0
     ):
         parser.error("--max-dataset-ram-mb must be a finite number > 0.")
+    if args.eval_every <= 0:
+        parser.error("--eval-every must be a positive integer.")
+    if args.plot_every <= 0:
+        parser.error("--plot-every must be a positive integer.")
 
     try:
         compute.compute_config_from_args(args)
@@ -672,6 +877,7 @@ def _train_lan_coordinator(
             port=args.lan_port,
             auth_token=args.lan_token,
             start_step=start_step,
+            compress=bool(getattr(args, "lan_compress", False)),
         ) as coord:
             console.get_logger().banner(
                 "PassGAN LAN Training Coordinator",
@@ -806,6 +1012,13 @@ def train(args: argparse.Namespace) -> None:
         resume_ckpt, start_step, prev_state = resolve_resume_checkpoint(
             args.output_dir, getattr(args, "resume_from", None)
         )
+        restored_keys = getattr(args, "_restored_param_keys", [])
+        if restored_keys:
+            console.info(
+                f"Restored {len(restored_keys)} parameter(s) from {RUN_PARAMS_NAME}: "
+                + ", ".join(restored_keys),
+                component="train",
+            )
 
     console.get_logger().banner(
         "PassGAN WGAN-GP Training (RESUMED)" if is_resuming else "PassGAN WGAN-GP Training",
@@ -821,6 +1034,7 @@ def train(args: argparse.Namespace) -> None:
         prev_state.get("cache_dir") if isinstance(prev_state, dict) and prev_state.get("cache_dir")
         else os.path.join(args.output_dir, ".cache")
     )
+    args.cache_dir = cache_dir
 
     with _open_or_build_dataset(
         args=args,
@@ -828,15 +1042,31 @@ def train(args: argparse.Namespace) -> None:
         available_ram_bytes=hw.available_ram_bytes,
         is_resuming=is_resuming,
     ) as dataset:
+        charmap = dataset.charmap
+        inv_charmap = dataset.inv_charmap
+        if is_resuming:
+            validate_resume_compatibility(args, len(charmap), prev_state)
+
+        # Auto-select maximum safe batch size only when explicitly requested (default stays 64).
+        if getattr(args, "auto_batch_size", False):
+            plan_preview = compute.resolve_devices(cfg, hardware=hw)
+            args.batch_size = compute.auto_select_batch_size(
+                plan=plan_preview,
+                hardware=hw,
+                seq_length=args.seq_length,
+                layer_dim=args.layer_dim,
+                vocab_size=len(charmap),
+                training=True,
+                gpu_memory_fraction=cfg.gpu_memory_fraction,
+                max_dataset_rows=dataset.num_lines,
+            )
+
         if dataset.num_lines < args.batch_size:
             raise ValueError(
                 f"Loaded {dataset.num_lines} usable passwords, fewer than --batch-size ({args.batch_size})."
             )
 
-        charmap = dataset.charmap
-        inv_charmap = dataset.inv_charmap
-        if is_resuming:
-            validate_resume_compatibility(args, len(charmap), prev_state)
+        save_run_params(args.output_dir, args)
         savemaps(args, charmap, inv_charmap)
 
         if dataset.sample_lines:
@@ -904,6 +1134,43 @@ def train(args: argparse.Namespace) -> None:
         lib.delete_param_aliases()
         tf.reset_default_graph()
 
+        # Place compact datasets (e.g., 100k passwords = 1 MiB) directly on /GPU:0 so
+        # training executes with ZERO feed_dict / PCIe host-to-device copies per step.
+        max_resident_bytes = 256 * 1024 * 1024
+        use_resident_gpu = (
+            plan.num_gpus > 0
+            and not bool(getattr(args, "no_resident_gpu", False))
+            and dataset.storage == "memory"
+            and dataset.data.nbytes <= max_resident_bytes
+        )
+        gpu_dataset_var = None
+        real_inputs_tensor = None
+        if use_resident_gpu:
+            with tf.device("/GPU:0"):
+                gpu_dataset_var = tf.Variable(
+                    dataset.data,
+                    trainable=False,
+                    name="passgan_gpu_dataset_cache",
+                )
+                rand_idx = tf.random.uniform(
+                    shape=[args.batch_size],
+                    minval=0,
+                    maxval=dataset.num_lines,
+                    dtype=tf.int32,
+                )
+                real_inputs_tensor = tf.cast(tf.gather(gpu_dataset_var, rand_idx), tf.int32)
+            console.ok(
+                f"GPU-resident dataset enabled ({dataset.data.nbytes / (1024 ** 2):.2f} MiB on /GPU:0; "
+                "zero PCIe copies per step).",
+                component="speed",
+            )
+        elif plan.num_gpus == 0:
+            console.warn(
+                "Training on CPU ONLY (no GPU active). For 200,000 iterations this can take 10+ hours; "
+                "use an NVIDIA GPU (--device gpu) for ~20x-100x faster training.",
+                component="speed",
+            )
+
         graph = compute.build_multi_device_train_graph(
             batch_size=args.batch_size,
             seq_length=args.seq_length,
@@ -912,19 +1179,46 @@ def train(args: argparse.Namespace) -> None:
             lamb=args.lamb,
             learning_rate=args.learning_rate,
             plan=plan,
+            fast_gpu_conv=cfg.fast_gpu_conv,
+            real_inputs_tensor=real_inputs_tensor,
         )
         console.info(f"Tower batch split: {graph['tower_sizes']}", component="compute")
+        if plan.num_gpus > 0 and cfg.fast_gpu_conv:
+            console.info("GPU Conv1D native NCW layout enabled (zero transpose overhead).", component="speed")
+        if plan.num_gpus > 0 and args.eval_every <= 100 and args.iters >= 10000:
+            console.info(
+                "Speed tip: raise --eval-every 1000 --plot-every 1000 (and try --xla --no-plots) "
+                "to avoid spending hours on periodic JSD/JPEG overhead.",
+                component="speed",
+            )
 
         if resume_ckpt:
             lib.plot.load_state(args.output_dir, start_iter=start_step)
         else:
             lib.plot.reset(args.output_dir)
 
-        # Create a single Saver outside the loop to avoid growing the TF graph.
-        model_saver = tf.train.Saver()
+        # Exclude the non-trainable GPU dataset cache from checkpoints to keep them 100% compatible.
+        saver_vars = (
+            [v for v in tf.global_variables() if v is not gpu_dataset_var]
+            if gpu_dataset_var is not None
+            else None
+        )
+        model_saver = tf.train.Saver(var_list=saver_vars)
         sess_config = compute.build_session_config(plan, cfg)
         rng = _init_rng(args.seed, prev_state)
-        gen = dataset.iter_batches(args.batch_size, rng=rng, chunk_size=args.chunk_size)
+        prefetcher = None
+        gen = None
+        if not use_resident_gpu:
+            raw_gen = dataset.iter_batches(args.batch_size, rng=rng, chunk_size=args.chunk_size)
+            prefetcher = (
+                None
+                if getattr(args, "no_prefetch", False)
+                else utils.PrefetchIterator(raw_gen, maxsize=64)
+            )
+            gen = prefetcher if prefetcher is not None else raw_gen
+        save_images = not bool(getattr(args, "no_plots", False))
+        eval_every = int(getattr(args, "eval_every", 100))
+        plot_every = int(getattr(args, "plot_every", 100))
         last_saved_iter = start_step if resume_ckpt else -1
         reporter = console.ProgressReporter(
             label="Training",
@@ -935,111 +1229,182 @@ def train(args: argparse.Namespace) -> None:
         )
 
         console.task("Opening TensorFlow session...", component="train")
-        with tf.Session(config=sess_config) as session:
-            if resume_ckpt:
-                console.task(
-                    f"Restoring checkpoint {resume_ckpt} (resuming at iteration {start_step:,})...",
-                    component="ckpt",
-                )
-                model_saver.restore(session, resume_ckpt)
-                console.ok(
-                    f"Checkpoint restored; continuing from iteration {start_step:,} to {args.iters:,}.",
-                    component="ckpt",
-                )
-            else:
-                console.task("Initializing model variables...", component="train")
-                session.run(tf.global_variables_initializer())
-                console.ok(
-                    "Variables initialized; starting training loop (first iteration warms up kernels).",
-                    component="train",
-                )
-
-            def generate_samples():
-                samples = session.run(graph["fake_inputs"])
-                token_indices = np.argmax(samples, axis=2)
-                return utils.decode_samples(token_indices, inv_charmap, strip_padding=False)
-
-            def save_checkpoint(step: int) -> None:
-                nonlocal last_saved_iter
-                ckpt_path = os.path.join(
-                    args.output_dir, "checkpoints", f"checkpoint_{step}.ckpt"
-                )
-                console.task(
-                    f"Saving checkpoint at iteration {step:,} -> {ckpt_path}",
-                    component="ckpt",
-                )
-                model_saver.save(session, ckpt_path)
-                save_training_state(
-                    args.output_dir,
-                    _build_state_dict(args, step, ckpt_path, len(charmap), cache_dir, rng),
-                )
-                console.ok(
-                    f"Saved checkpoint_{step}.ckpt and {TRAINING_STATE_NAME}",
-                    component="ckpt",
-                )
-                last_saved_iter = step
-
-            iteration = start_step
-            try:
-                for iteration in range(start_step, args.iters):
-                    start_time = time.time()
-
-                    # Train generator
-                    if iteration > 0:
-                        session.run(graph["gen_train_op"])
-
-                    # Train critic
-                    disc_cost_val = 0.0
-                    for _ in range(args.critic_iters):
-                        data_batch = next(gen)
-                        disc_cost_val, _ = session.run(
-                            [graph["disc_cost"], graph["disc_train_op"]],
-                            feed_dict={graph["real_inputs_discrete"]: data_batch},
-                        )
-
-                    if not np.isfinite(disc_cost_val):
-                        console.warn(
-                            f"Non-finite critic cost ({disc_cost_val}) at iteration {iteration}",
-                            component="train",
-                        )
-
-                    lib.plot.plot("time", time.time() - start_time)
-                    lib.plot.plot("train disc cost", float(disc_cost_val))
-                    reporter.maybe_report(
-                        iteration + 1,
-                        extra=f"disc_cost={disc_cost_val:.4f}",
-                        force=(iteration == start_step),
+        try:
+            with tf.Session(config=sess_config) as session:
+                if resume_ckpt:
+                    console.task(
+                        f"Restoring checkpoint {resume_ckpt} (resuming at iteration {start_step:,})...",
+                        component="ckpt",
+                    )
+                    model_saver.restore(session, resume_ckpt)
+                    if gpu_dataset_var is not None:
+                        session.run(gpu_dataset_var.initializer)
+                    console.ok(
+                        f"Checkpoint restored; continuing from iteration {start_step:,} to {args.iters:,}.",
+                        component="ckpt",
+                    )
+                else:
+                    console.task("Initializing model variables...", component="train")
+                    session.run(tf.global_variables_initializer())
+                    console.ok(
+                        "Variables initialized; starting training loop (first iteration warms up kernels).",
+                        component="train",
                     )
 
-                    if iteration % 100 == 0 and iteration > 0:
-                        console.info(
-                            f"Evaluating and saving samples at iteration {iteration:,}...",
-                            component="eval",
+                # Compile C++ callables once to eliminate per-call feed_dict hashing overhead.
+                if hasattr(session, "make_callable"):
+                    gen_step = session.make_callable(graph["gen_train_op"])
+                    if use_resident_gpu:
+                        disc_only_step = session.make_callable(graph["disc_train_op"])
+                        disc_cost_step = session.make_callable(
+                            [graph["disc_cost"], graph["disc_train_op"]]
                         )
-                        _log_iteration_samples(
-                            args, iteration, generate_samples, true_char_ngram_lms
+                    else:
+                        disc_only_step = session.make_callable(
+                            graph["disc_train_op"],
+                            feed_list=[graph["real_inputs_discrete"]],
+                        )
+                        disc_cost_step = session.make_callable(
+                            [graph["disc_cost"], graph["disc_train_op"]],
+                            feed_list=[graph["real_inputs_discrete"]],
+                        )
+                    console.info(
+                        "Compiled fast session callables (async critic steps + single cost fetch/iter).",
+                        component="speed",
+                    )
+                else:
+                    def gen_step():
+                        return session.run(graph["gen_train_op"])
+
+                    def disc_only_step(batch=None):
+                        if use_resident_gpu:
+                            return session.run(graph["disc_train_op"])
+                        return session.run(
+                            graph["disc_train_op"],
+                            feed_dict={graph["real_inputs_discrete"]: batch},
                         )
 
-                    if iteration % args.save_every == 0 and iteration > 0:
+                    def disc_cost_step(batch=None):
+                        if use_resident_gpu:
+                            return session.run([graph["disc_cost"], graph["disc_train_op"]])
+                        return session.run(
+                            [graph["disc_cost"], graph["disc_train_op"]],
+                            feed_dict={graph["real_inputs_discrete"]: batch},
+                        )
+
+                def generate_samples():
+                    samples = session.run(graph["fake_inputs"])
+                    token_indices = np.argmax(samples, axis=2)
+                    return utils.decode_samples(token_indices, inv_charmap, strip_padding=False)
+
+                def save_checkpoint(step: int) -> None:
+                    nonlocal last_saved_iter
+                    ckpt_path = os.path.join(
+                        args.output_dir, "checkpoints", f"checkpoint_{step}.ckpt"
+                    )
+                    console.task(
+                        f"Saving checkpoint at iteration {step:,} -> {ckpt_path}",
+                        component="ckpt",
+                    )
+                    model_saver.save(session, ckpt_path)
+                    save_training_state(
+                        args.output_dir,
+                        _build_state_dict(args, step, ckpt_path, len(charmap), cache_dir, rng),
+                    )
+                    console.ok(
+                        f"Saved checkpoint_{step}.ckpt and {TRAINING_STATE_NAME}",
+                        component="ckpt",
+                    )
+                    last_saved_iter = step
+
+                iteration = start_step
+                critic_iters = args.critic_iters
+                diag_start = None
+                try:
+                    for iteration in range(start_step, args.iters):
+                        start_time = time.time()
+
+                        # Train generator
+                        if iteration > 0:
+                            gen_step()
+
+                        # Train critic: keep sub-steps 0..k-2 async (no scalar GPU->CPU sync).
+                        if use_resident_gpu:
+                            for _ in range(critic_iters - 1):
+                                disc_only_step()
+                            disc_cost_val, _ = disc_cost_step()
+                        else:
+                            for _ in range(critic_iters - 1):
+                                disc_only_step(next(gen))  # type: ignore[arg-type]
+                            disc_cost_val, _ = disc_cost_step(next(gen))  # type: ignore[arg-type]
+
+                        if not np.isfinite(disc_cost_val):
+                            console.warn(
+                                f"Non-finite critic cost ({disc_cost_val}) at iteration {iteration}",
+                                component="train",
+                            )
+
+                        iter_time = time.time() - start_time
+                        lib.plot.plot("time", iter_time)
+                        lib.plot.plot("train disc cost", float(disc_cost_val))
+                        reporter.maybe_report(
+                            iteration + 1,
+                            extra=f"disc_cost={disc_cost_val:.4f} | {iter_time * 1000:.1f}ms/iter",
+                            force=(iteration == start_step),
+                        )
+
+                        # Print projected total wall time right after warmup (iter start_step + 5).
+                        if iteration == start_step + 1:
+                            diag_start = time.monotonic()
+                        elif iteration == start_step + 6 and diag_start is not None:
+                            dt = max(1e-6, time.monotonic() - diag_start)
+                            avg_ms = (dt / 5.0) * 1000.0
+                            est_total_s = (args.iters - (iteration + 1)) * (dt / 5.0)
+                            console.info(
+                                f"Measured steady speed: {avg_ms:.1f} ms/iter "
+                                f"({5.0 / dt:.1f} iter/s) | est. remaining {console.format_duration(est_total_s)}",
+                                component="speed",
+                            )
+
+                        if iteration % eval_every == 0 and iteration > 0:
+                            t_eval = time.monotonic()
+                            console.info(
+                                f"Evaluating and saving samples at iteration {iteration:,}...",
+                                component="eval",
+                            )
+                            _log_iteration_samples(
+                                args, iteration, generate_samples, true_char_ngram_lms
+                            )
+                            console.debug(
+                                f"Eval completed in {(time.monotonic() - t_eval) * 1000:.0f} ms",
+                                component="eval",
+                            )
+
+                        if iteration % args.save_every == 0 and iteration > 0:
+                            save_checkpoint(iteration)
+
+                        if iteration % plot_every == 0:
+                            lib.plot.flush(save_images=save_images)
+
+                        lib.plot.tick()
+
+                    if last_saved_iter != args.iters:
+                        save_checkpoint(args.iters)
+                    lib.plot.flush(save_images=save_images)
+                    console.ok(
+                        f"Training completed ({args.iters:,} iterations).", component="train"
+                    )
+                except KeyboardInterrupt:
+                    console.warn(
+                        f"Training interrupted at iteration {iteration:,}; saving resume checkpoint & logs...",
+                        component="train",
+                    )
+                    if iteration > start_step and last_saved_iter != iteration:
                         save_checkpoint(iteration)
-
-                    if iteration % 100 == 0:
-                        lib.plot.flush()
-
-                    lib.plot.tick()
-
-                if last_saved_iter != args.iters:
-                    save_checkpoint(args.iters)
-                lib.plot.flush()
-                console.ok(f"Training completed ({args.iters:,} iterations).", component="train")
-            except KeyboardInterrupt:
-                console.warn(
-                    f"Training interrupted at iteration {iteration:,}; saving resume checkpoint & logs...",
-                    component="train",
-                )
-                if iteration > start_step and last_saved_iter != iteration:
-                    save_checkpoint(iteration)
-                lib.plot.flush()
+                    lib.plot.flush(save_images=save_images)
+        finally:
+            if prefetcher is not None:
+                prefetcher.close()
 
 
 def main(argv: Optional[list[str]] = None) -> int:

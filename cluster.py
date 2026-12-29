@@ -71,6 +71,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Optional batch-size override for sampling worker.",
     )
     worker_p.add_argument(
+        "--auto-batch-size",
+        action="store_true",
+        dest="auto_batch_size",
+        help="Detect local VRAM/RAM and auto-select the largest safe sampling batch size.",
+    )
+    worker_p.add_argument(
         "--flush-every",
         type=int,
         default=1000,
@@ -137,6 +143,7 @@ def run_sample_worker(args: argparse.Namespace) -> int:
     )
 
     cached_key = None
+    cached_auto_batch = None
     session = None
     fake_inputs = None
 
@@ -147,10 +154,26 @@ def run_sample_worker(args: argparse.Namespace) -> int:
             session = None
 
     def gen_shard(task: dict) -> list[str]:
-        nonlocal cached_key, session, fake_inputs
-        batch_size = int(args.batch_size or task["batch_size"])
+        nonlocal cached_key, cached_auto_batch, session, fake_inputs
         seq_len = int(task["seq_length"])
         layer_dim = int(task["layer_dim"])
+        if args.batch_size is not None:
+            batch_size = int(args.batch_size)
+        elif getattr(args, "auto_batch_size", False):
+            if cached_auto_batch is None:
+                hw = compute.detect_hardware()
+                cached_auto_batch = compute.auto_select_batch_size(
+                    plan=plan,
+                    hardware=hw,
+                    seq_length=seq_len,
+                    layer_dim=layer_dim,
+                    vocab_size=len(charmap),
+                    training=False,
+                    gpu_memory_fraction=args.gpu_memory_fraction,
+                )
+            batch_size = cached_auto_batch
+        else:
+            batch_size = int(task["batch_size"])
         key = (batch_size, seq_len, layer_dim)
 
         if key != cached_key or session is None:

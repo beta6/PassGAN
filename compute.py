@@ -10,6 +10,8 @@ import argparse
 import dataclasses
 import math
 import os
+import shutil
+import subprocess
 import warnings
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
@@ -18,6 +20,7 @@ import numpy as np
 import console
 import models
 import tflib as lib
+import tflib.ops.conv1d as conv1d
 
 VALID_DEVICE_MODES = ("auto", "cpu", "gpu", "multi-cpu", "multi-gpu", "all")
 _VAR_OP_TYPES = frozenset({"Variable", "VariableV2", "AutoReloadVariable", "VarHandleOp"})
@@ -34,12 +37,15 @@ class DeviceSpec:
 
 @dataclasses.dataclass(frozen=True)
 class HardwareInfo:
-    """Detected local CPU, GPU, and RAM information."""
+    """Detected local CPU, GPU, VRAM, and RAM information."""
 
     cpu_count: int
     gpus: Tuple[str, ...]
     total_ram_bytes: Optional[int] = None
     available_ram_bytes: Optional[int] = None
+    gpu_memory_total_bytes: Tuple[Optional[int], ...] = ()
+    gpu_memory_free_bytes: Tuple[Optional[int], ...] = ()
+    gpu_names: Tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,6 +61,8 @@ class ComputeConfig:
     cpu_weight: float = 0.25
     gpu_memory_growth: bool = True
     gpu_memory_fraction: Optional[float] = None
+    fast_gpu_conv: bool = True
+    xla_jit: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -119,6 +127,59 @@ def _read_linux_meminfo(path: str = "/proc/meminfo") -> Tuple[Optional[int], Opt
     return total, avail
 
 
+def parse_nvidia_smi_csv(
+    csv_text: str,
+) -> Tuple[Tuple[str, ...], Tuple[Optional[int], ...], Tuple[Optional[int], ...]]:
+    """Parse ``nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits``."""
+    names: List[str] = []
+    totals: List[Optional[int]] = []
+    frees: List[Optional[int]] = []
+    for raw_line in csv_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        name = parts[0] or "GPU"
+        try:
+            total_b: Optional[int] = int(float(parts[1]) * 1024 * 1024)
+        except ValueError:
+            total_b = None
+        try:
+            free_b: Optional[int] = int(float(parts[2]) * 1024 * 1024)
+        except ValueError:
+            free_b = None
+        names.append(name)
+        totals.append(total_b)
+        frees.append(free_b)
+    return tuple(names), tuple(totals), tuple(frees)
+
+
+def _query_nvidia_smi() -> Tuple[Tuple[str, ...], Tuple[Optional[int], ...], Tuple[Optional[int], ...]]:
+    """Query GPU names and total/free VRAM via nvidia-smi without a shell."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return (), (), ()
+    try:
+        proc = subprocess.run(
+            [
+                exe,
+                "--query-gpu=name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (), (), ()
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return (), (), ()
+    return parse_nvidia_smi_csv(proc.stdout)
+
+
 def _detect_tf_gpus() -> Tuple[str, ...]:
     """Return physical GPU names reported by TensorFlow, or () if unavailable."""
     try:
@@ -133,16 +194,31 @@ def _detect_tf_gpus() -> Tuple[str, ...]:
 def detect_hardware(
     gpu_detector: Optional[Callable[[], Sequence[str]]] = None,
     meminfo_path: str = "/proc/meminfo",
+    nvidia_smi_query: Optional[
+        Callable[[], Tuple[Tuple[str, ...], Tuple[Optional[int], ...], Tuple[Optional[int], ...]]]
+    ] = None,
 ) -> HardwareInfo:
-    """Inspect local CPU count, available RAM, and visible GPUs."""
+    """Inspect local CPU count, available RAM, visible GPUs, and GPU VRAM."""
     cpu_count = max(1, os.cpu_count() or 1)
-    gpus = tuple(gpu_detector()) if gpu_detector is not None else _detect_tf_gpus()
+    gpu_names, gpu_totals, gpu_frees = (
+        nvidia_smi_query()
+        if nvidia_smi_query is not None
+        else (() , (), ()) if gpu_detector is not None else _query_nvidia_smi()
+    )
+    if gpu_detector is not None:
+        gpus = tuple(gpu_detector())
+    else:
+        tf_gpus = _detect_tf_gpus()
+        gpus = tf_gpus if tf_gpus else tuple(f"/GPU:{i}" for i in range(len(gpu_names)))
     total_ram, avail_ram = _read_linux_meminfo(meminfo_path)
     return HardwareInfo(
         cpu_count=cpu_count,
         gpus=gpus,
         total_ram_bytes=total_ram,
         available_ram_bytes=avail_ram,
+        gpu_memory_total_bytes=gpu_totals,
+        gpu_memory_free_bytes=gpu_frees,
+        gpu_names=gpu_names,
     )
 
 
@@ -211,7 +287,8 @@ def resolve_devices(
         )
         tf_gpu_count = requested_gpus
         tf_cpu_count = 1
-        ps_device = "/CPU:0" if requested_gpus > 1 else "/GPU:0"
+        # Keep parameters & Adam slots in fast GPU VRAM instead of bouncing over PCIe via CPU.
+        ps_device = "/GPU:0"
 
     elif config.mode == "cpu":
         devices = (DeviceSpec("/CPU:0", "CPU", config.cpu_weight),)
@@ -243,7 +320,8 @@ def resolve_devices(
         devices = tuple(dev_list)
         tf_gpu_count = requested_gpus
         tf_cpu_count = n_cpu
-        ps_device = "/CPU:0"
+        # Keep parameters on /GPU:0 when any GPU exists so GPU steps never stall on PCIe Adam updates.
+        ps_device = "/GPU:0" if requested_gpus > 0 else "/CPU:0"
 
     else:  # "auto"
         if requested_gpus > 0:
@@ -253,7 +331,7 @@ def resolve_devices(
             )
             tf_gpu_count = requested_gpus
             tf_cpu_count = 1
-            ps_device = "/CPU:0" if requested_gpus > 1 else "/GPU:0"
+            ps_device = "/GPU:0"
         else:
             devices = (DeviceSpec("/CPU:0", "CPU", config.cpu_weight),)
             tf_gpu_count = 0
@@ -377,6 +455,122 @@ def check_memory_budget(
     return est, avail, ok
 
 
+def _largest_power_of_two_at_most(value: int) -> int:
+    if value <= 1:
+        return 1
+    return 1 << (value.bit_length() - 1)
+
+
+def auto_select_batch_size(
+    plan: DevicePlan,
+    hardware: HardwareInfo,
+    seq_length: int,
+    layer_dim: int,
+    vocab_size: int,
+    training: bool = True,
+    gpu_memory_fraction: Optional[float] = None,
+    ram_fraction: float = 0.5,
+    min_batch: Optional[int] = None,
+    max_batch: Optional[int] = None,
+    max_dataset_rows: Optional[int] = None,
+) -> int:
+    """Choose the largest safe power-of-two batch size for the active ``DevicePlan``.
+
+    Respects per-GPU free/total VRAM (when reported by ``nvidia-smi``) and available
+    system RAM, leaving headroom for cuDNN workspaces, optimizer state, and OS cache.
+    """
+    bytes_per_sample = max(
+        1, estimate_batch_memory_bytes(1, seq_length, layer_dim, vocab_size, training=training)
+    )
+    default_min = 64
+    default_max = 512 if training else 16384
+    lo = max(1, min_batch if min_batch is not None else default_min)
+    hi = max(lo, max_batch if max_batch is not None else default_max)
+    if max_dataset_rows is not None and max_dataset_rows > 0:
+        hi = min(hi, max_dataset_rows)
+        lo = min(lo, hi)
+
+    weights = plan.weights
+    total_weight = sum(weights)
+    workspace_reserve = (512 if training else 256) * 1024 * 1024
+    # Account for CPU-side host buffers and OS cache when computing RAM limits.
+    ram_budget_total = (
+        int(hardware.available_ram_bytes * ram_fraction)
+        if hardware.available_ram_bytes is not None
+        else None
+    )
+
+    total_cap = hi
+    reason_parts: List[str] = []
+
+    gpu_idx = 0
+    for dev, weight in zip(plan.devices, weights):
+        share = weight / total_weight
+        if dev.kind == "GPU":
+            free_b = (
+                hardware.gpu_memory_free_bytes[gpu_idx]
+                if gpu_idx < len(hardware.gpu_memory_free_bytes)
+                else None
+            )
+            total_b = (
+                hardware.gpu_memory_total_bytes[gpu_idx]
+                if gpu_idx < len(hardware.gpu_memory_total_bytes)
+                else None
+            )
+            gpu_idx += 1
+
+            usable_vram: Optional[int] = None
+            if gpu_memory_fraction is not None and total_b is not None:
+                capped = int(total_b * gpu_memory_fraction * 0.85)
+                usable_vram = min(capped, int(free_b * 0.85)) if free_b is not None else capped
+            elif free_b is not None:
+                usable_vram = int(free_b * 0.75)
+            elif total_b is not None:
+                usable_vram = int(total_b * 0.70)
+
+            if usable_vram is not None:
+                net_vram = max(bytes_per_sample, usable_vram - workspace_reserve)
+                dev_max_samples = max(1, net_vram // bytes_per_sample)
+                # Convert per-device sample limit back to total batch size via its weight share.
+                implied_total = max(1, int(dev_max_samples / max(1e-6, share)))
+                total_cap = min(total_cap, implied_total)
+                reason_parts.append(
+                    f"{dev.name}({net_vram / (1024 ** 2):.0f} MiB usable)"
+                )
+        else:
+            if ram_budget_total is not None:
+                cpu_budget = max(bytes_per_sample, int(ram_budget_total * share))
+                dev_max_samples = max(1, cpu_budget // bytes_per_sample)
+                implied_total = max(1, int(dev_max_samples / max(1e-6, share)))
+                total_cap = min(total_cap, implied_total)
+                reason_parts.append(
+                    f"{dev.name}({cpu_budget / (1024 ** 2):.0f} MiB RAM)"
+                )
+
+    if not reason_parts:
+        # Unknown VRAM and RAM: choose a safe power-of-two default scaled by device count.
+        chosen = min(hi, max(lo, _largest_power_of_two_at_most(default_min * len(plan.devices))))
+        console.info(
+            f"Auto batch size: {chosen} (no VRAM/RAM limit reported; using safe baseline)",
+            component="compute",
+        )
+        return chosen
+
+    clamped = max(lo, min(hi, total_cap))
+    chosen = _largest_power_of_two_at_most(clamped)
+    if chosen < lo:
+        chosen = lo
+    if max_dataset_rows is not None and chosen > max_dataset_rows:
+        chosen = max(1, max_dataset_rows)
+
+    console.ok(
+        f"Auto batch size: {chosen} (limits: {', '.join(reason_parts)}; "
+        f"~{estimate_batch_memory_bytes(chosen, seq_length, layer_dim, vocab_size, training) / (1024 ** 2):.1f} MiB est.)",
+        component="compute",
+    )
+    return chosen
+
+
 def make_device_setter(tower_device: str, ps_device: str) -> Callable[[Any], str]:
     """Return a TF1-compatible device placement function placing variables on ``ps_device``."""
 
@@ -403,7 +597,7 @@ def build_session_config(plan: DevicePlan, config: ComputeConfig):
     if config.gpu_memory_fraction is not None:
         gpu_options.per_process_gpu_memory_fraction = config.gpu_memory_fraction
 
-    return tf.ConfigProto(
+    cfg_proto = tf.ConfigProto(
         allow_soft_placement=True,
         log_device_placement=False,
         device_count=device_count or None,
@@ -411,6 +605,12 @@ def build_session_config(plan: DevicePlan, config: ComputeConfig):
         intra_op_parallelism_threads=plan.intra_op_threads,
         inter_op_parallelism_threads=plan.inter_op_threads,
     )
+    if config.xla_jit:
+        console.info("Enabling XLA JIT compilation (global_jit_level=ON_1).", component="compute")
+        cfg_proto.graph_options.optimizer_options.global_jit_level = (
+            tf.OptimizerOptions.ON_1
+        )
+    return cfg_proto
 
 
 def average_gradients(
@@ -462,6 +662,7 @@ def build_multi_device_sample_graph(
     layer_dim: int,
     vocab_size: int,
     plan: DevicePlan,
+    fast_gpu_conv: bool = True,
 ):
     """Build a single- or multi-device sampling graph sharing Generator weights.
 
@@ -483,8 +684,9 @@ def build_multi_device_sample_graph(
 
     tower_outputs = []
     for dev, sub_batch in active_alloc:
+        fmt = "NCW" if (fast_gpu_conv and dev.kind == "GPU") else "NWC"
         setter = make_device_setter(dev.name, plan.ps_device)
-        with tf.device(setter):
+        with tf.device(setter), conv1d.use_data_format(fmt):
             fake_part = models.Generator(sub_batch, seq_length, layer_dim, vocab_size)
             tower_outputs.append(fake_part)
 
@@ -503,6 +705,8 @@ def build_multi_device_train_graph(
     lamb: float,
     learning_rate: float,
     plan: DevicePlan,
+    fast_gpu_conv: bool = True,
+    real_inputs_tensor=None,
 ):
     """Build a single- or multi-device WGAN-GP training graph preserving model names.
 
@@ -525,9 +729,12 @@ def build_multi_device_train_graph(
         component="compute",
     )
 
-    real_inputs_discrete = tf.placeholder(
-        tf.int32, shape=[batch_size, seq_length], name="real_inputs_discrete"
-    )
+    if real_inputs_tensor is not None:
+        real_inputs_discrete = real_inputs_tensor
+    else:
+        real_inputs_discrete = tf.placeholder(
+            tf.int32, shape=[batch_size, seq_length], name="real_inputs_discrete"
+        )
     gen_opt = tf.train.AdamOptimizer(
         learning_rate=learning_rate, beta1=0.5, beta2=0.9
     )
@@ -550,8 +757,10 @@ def build_multi_device_train_graph(
     disc_params = None
 
     for (dev, sub_batch), real_part_discrete in zip(active_alloc, real_splits):
+        # Use native NCW on GPU towers to eliminate 2 transposes per Conv1D layer.
+        fmt = "NCW" if (fast_gpu_conv and dev.kind == "GPU") else "NWC"
         setter = make_device_setter(dev.name, plan.ps_device)
-        with tf.device(setter):
+        with tf.device(setter), conv1d.use_data_format(fmt):
             real_inputs = tf.one_hot(real_part_discrete, vocab_size)
             fake_inputs = models.Generator(
                 sub_batch, seq_length, layer_dim, vocab_size
@@ -696,6 +905,18 @@ def add_compute_args(parser: argparse.ArgumentParser) -> None:
         dest="gpu_memory_fraction",
         help="Optional fraction (0, 1] of GPU memory allowed per process.",
     )
+    group.add_argument(
+        "--no-fast-conv",
+        action="store_true",
+        dest="no_fast_conv",
+        help="Disable native NCW Conv1D layout on GPU towers (use NWC transpose fallback).",
+    )
+    group.add_argument(
+        "--xla",
+        action="store_true",
+        dest="xla",
+        help="Enable TensorFlow XLA JIT compilation (can accelerate small Conv1D models on GPU).",
+    )
 
 
 def compute_config_from_args(args: argparse.Namespace) -> ComputeConfig:
@@ -710,6 +931,8 @@ def compute_config_from_args(args: argparse.Namespace) -> ComputeConfig:
         cpu_weight=getattr(args, "cpu_weight", 0.25),
         gpu_memory_growth=not getattr(args, "no_gpu_memory_growth", False),
         gpu_memory_fraction=getattr(args, "gpu_memory_fraction", None),
+        fast_gpu_conv=not getattr(args, "no_fast_conv", False),
+        xla_jit=bool(getattr(args, "xla", False)),
     )
     validate_compute_config(cfg)
     return cfg

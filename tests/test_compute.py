@@ -63,7 +63,7 @@ class TestComputePlanning(unittest.TestCase):
 
         plan_gpu = compute.resolve_devices(compute.ComputeConfig(mode="auto"), self.hw_2_gpu)
         self.assertEqual([d.name for d in plan_gpu.devices], ["/GPU:0", "/GPU:1"])
-        self.assertEqual(plan_gpu.ps_device, "/CPU:0")
+        self.assertEqual(plan_gpu.ps_device, "/GPU:0")
         self.assertTrue(plan_gpu.use_multi_device)
 
     def test_resolve_multi_cpu_and_cpu(self):
@@ -109,7 +109,7 @@ class TestComputePlanning(unittest.TestCase):
             [d.name for d in plan_all.devices], ["/GPU:0", "/GPU:1", "/CPU:0", "/CPU:1"]
         )
         self.assertEqual(plan_all.weights, (1.0, 1.0, 0.25, 0.25))
-        self.assertEqual(plan_all.ps_device, "/CPU:0")
+        self.assertEqual(plan_all.ps_device, "/GPU:0")
         self.assertIn("mode=all", plan_all.summary())
 
         # Mode "all" on CPU-only machine still runs cleanly using CPU.

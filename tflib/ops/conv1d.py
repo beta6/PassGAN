@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import contextlib
+from typing import Iterator, Optional, Tuple
 
 import numpy as np
 
@@ -10,6 +11,32 @@ import tflib as lib
 
 _default_weightnorm = False
 _WEIGHTNORM_EPS = 1e-12
+_VALID_FORMATS = ("NWC", "NCW")
+_data_format = "NWC"
+
+
+def set_data_format(fmt: str) -> None:
+    """Set Conv1D compute layout: ``'NWC'`` (CPU-safe) or ``'NCW'`` (fast native GPU)."""
+    global _data_format
+    if fmt not in _VALID_FORMATS:
+        raise ValueError(f"Unsupported Conv1D data_format {fmt!r}; expected one of {_VALID_FORMATS}.")
+    _data_format = fmt
+
+
+def get_data_format() -> str:
+    """Return the active Conv1D compute layout."""
+    return _data_format
+
+
+@contextlib.contextmanager
+def use_data_format(fmt: str) -> Iterator[None]:
+    """Temporarily override Conv1D compute layout (e.g. ``'NCW'`` on GPU towers)."""
+    prev = _data_format
+    set_data_format(fmt)
+    try:
+        yield
+    finally:
+        set_data_format(prev)
 
 
 def enable_default_weightnorm() -> None:
@@ -156,9 +183,25 @@ def Conv1D(
             with tf.name_scope("filter_mask"):
                 filters = filters * mask
 
-        # Transpose NCW -> NWC so conv1d works reliably on both CPU and GPU while
-        # keeping filter shape (width, in_channels, out_channels) identical to
-        # existing checkpoints.
+        if _data_format == "NCW":
+            # Native NCW avoids 2 transpose kernels per Conv1D on cuDNN/GPU towers
+            # while keeping filter shape (width, in_channels, out_channels) unchanged.
+            result = tf.nn.conv1d(
+                input=inputs,
+                filters=filters,
+                stride=stride,
+                padding="SAME",
+                data_format="NCW",
+            )
+            if biases:
+                _biases = lib.param(
+                    name + ".Biases",
+                    np.zeros([output_dim], dtype=np.float32),
+                )
+                result = result + tf.reshape(_biases, [1, output_dim, 1])
+            return result
+
+        # Safe CPU/default path: transpose NCW -> NWC around conv1d.
         inputs_nwc = tf.transpose(inputs, [0, 2, 1])
         result_nwc = tf.nn.conv1d(
             input=inputs_nwc,

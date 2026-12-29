@@ -341,6 +341,7 @@ class ShardQueue:
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
         base_seed: Optional[int] = None,
         clock: Callable[[], float] = time.monotonic,
+        adaptive: bool = False,
     ):
         if total_samples <= 0:
             raise ValueError(f"total_samples must be positive (got {total_samples}).")
@@ -353,22 +354,28 @@ class ShardQueue:
         self._total_samples = total_samples
         self._shard_size = shard_size
         self._lease_seconds = lease_seconds
+        self._base_seed = base_seed
         self._clock = clock
+        self._adaptive = bool(adaptive)
         self._completed_samples = 0
         self._completed_count = 0
+        self._next_shard_id = 0
+        self._remaining_unassigned = total_samples if self._adaptive else 0
 
         self._shards: Dict[int, _Shard] = {}
         self._pending: collections.deque[int] = collections.deque()
 
-        remaining = total_samples
-        shard_id = 0
-        while remaining > 0:
-            count = min(shard_size, remaining)
-            seed = (base_seed + shard_id) if base_seed is not None else None
-            self._shards[shard_id] = _Shard(shard_id=shard_id, num_samples=count, seed=seed)
-            self._pending.append(shard_id)
-            remaining -= count
-            shard_id += 1
+        if not self._adaptive:
+            remaining = total_samples
+            shard_id = 0
+            while remaining > 0:
+                count = min(shard_size, remaining)
+                seed = (base_seed + shard_id) if base_seed is not None else None
+                self._shards[shard_id] = _Shard(shard_id=shard_id, num_samples=count, seed=seed)
+                self._pending.append(shard_id)
+                remaining -= count
+                shard_id += 1
+            self._next_shard_id = shard_id
 
     def _reclaim_expired_locked(self, now: float) -> None:
         for shard in self._shards.values():
@@ -385,18 +392,38 @@ class ShardQueue:
                 shard.lease_expires_at = 0.0
                 self._pending.append(shard.shard_id)
 
-    def acquire(self, worker_id: str) -> Optional[_Shard]:
-        """Lease the next pending (or expired) shard to ``worker_id``."""
+    def acquire(self, worker_id: str, preferred_size: Optional[int] = None) -> Optional[_Shard]:
+        """Lease the next pending (or expired) shard to ``worker_id``.
+
+        When ``adaptive=True``, carves dynamic shard sizes proportional to worker
+        speed so fast GPUs take larger chunks while slow CPUs avoid straggler stalls.
+        """
         with self._lock:
             now = self._clock()
             self._reclaim_expired_locked(now)
-            if not self._pending:
-                return None
-            shard_id = self._pending.popleft()
-            shard = self._shards[shard_id]
-            shard.assigned_to = worker_id
-            shard.lease_expires_at = now + self._lease_seconds
-            return dataclasses.replace(shard)
+            if self._pending:
+                shard_id = self._pending.popleft()
+                shard = self._shards[shard_id]
+                shard.assigned_to = worker_id
+                shard.lease_expires_at = now + self._lease_seconds
+                return dataclasses.replace(shard)
+            if self._adaptive and self._remaining_unassigned > 0:
+                req_size = preferred_size if (preferred_size and preferred_size > 0) else self._shard_size
+                count = min(int(req_size), self._remaining_unassigned)
+                shard_id = self._next_shard_id
+                self._next_shard_id += 1
+                self._remaining_unassigned -= count
+                seed = (self._base_seed + shard_id) if self._base_seed is not None else None
+                shard = _Shard(
+                    shard_id=shard_id,
+                    num_samples=count,
+                    seed=seed,
+                    assigned_to=worker_id,
+                    lease_expires_at=now + self._lease_seconds,
+                )
+                self._shards[shard_id] = shard
+                return dataclasses.replace(shard)
+            return None
 
     def complete(self, shard_id: int, sample_count: int) -> bool:
         """Mark ``shard_id`` completed. Returns False if duplicate or invalid count."""
@@ -470,6 +497,7 @@ class SamplingCoordinatorServer:
         base_seed: Optional[int] = None,
         max_payload_bytes: int = DEFAULT_MAX_TENSOR_BYTES,
         clock: Callable[[], float] = time.monotonic,
+        adaptive_shards: bool = False,
     ):
         if seq_length <= 0 or layer_dim <= 0 or batch_size <= 0:
             raise ValueError("seq_length, layer_dim, and batch_size must be positive.")
@@ -479,6 +507,8 @@ class SamplingCoordinatorServer:
         self.seq_length = seq_length
         self.layer_dim = layer_dim
         self.batch_size = batch_size
+        self.shard_size = shard_size
+        self.adaptive_shards = bool(adaptive_shards)
         self.auth_token = _normalize_token(auth_token)
         self.max_payload_bytes = max_payload_bytes
         self.queue = ShardQueue(
@@ -487,6 +517,7 @@ class SamplingCoordinatorServer:
             lease_seconds=lease_seconds,
             base_seed=base_seed,
             clock=clock,
+            adaptive=adaptive_shards,
         )
 
         out_dir = os.path.dirname(os.path.abspath(output_path))
@@ -495,6 +526,7 @@ class SamplingCoordinatorServer:
         self._out_file = open(output_path, "a" if append else "w", encoding="utf-8")
         self._done_event = threading.Event()
         self._workers: Dict[str, float] = {}
+        self._worker_rates: Dict[str, float] = {}
         self._workers_lock = threading.Lock()
 
         coordinator = self
@@ -511,6 +543,8 @@ class SamplingCoordinatorServer:
                     st = coordinator.queue.status()
                     with coordinator._workers_lock:
                         st["workers_seen"] = len(coordinator._workers)
+                        st["worker_rates"] = dict(coordinator._worker_rates)
+                        st["total_samples_per_sec"] = sum(coordinator._worker_rates.values())
                     st["job_id"] = coordinator.job_id
                     self._send_json(200, st)
                 elif parsed.path == "/task":
@@ -519,7 +553,8 @@ class SamplingCoordinatorServer:
                     is_new = coordinator._mark_worker(worker_id)
                     if is_new:
                         console.info(f"Worker joined sampling job: {worker_id}", component="lan")
-                    shard = coordinator.queue.acquire(worker_id)
+                    preferred = coordinator.recommend_shard_size(worker_id)
+                    shard = coordinator.queue.acquire(worker_id, preferred_size=preferred)
                     if shard is None:
                         st = coordinator.queue.status()
                         self._send_json(200, {"done": st["done"], "task": None})
@@ -585,6 +620,13 @@ class SamplingCoordinatorServer:
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
+                    worker_id = qs.get("worker_id", [None])[0]
+                    raw_rate = self.headers.get("X-Throughput")
+                    if worker_id and raw_rate:
+                        try:
+                            coordinator.record_worker_rate(worker_id, float(raw_rate))
+                        except ValueError:
+                            pass
                     self._send_json(
                         200,
                         {"accepted": accepted, "done": coordinator.queue.is_done},
@@ -610,6 +652,34 @@ class SamplingCoordinatorServer:
             is_new = worker_id not in self._workers
             self._workers[worker_id] = time.monotonic()
             return is_new
+
+    def record_worker_rate(self, worker_id: str, samples_per_sec: float) -> None:
+        """Update smoothed throughput estimate (EMA) for adaptive shard sizing."""
+        if not math.isfinite(samples_per_sec) or samples_per_sec <= 0:
+            return
+        with self._workers_lock:
+            prev = self._worker_rates.get(worker_id)
+            self._worker_rates[worker_id] = (
+                samples_per_sec if prev is None else (0.6 * samples_per_sec + 0.4 * prev)
+            )
+
+    def recommend_shard_size(self, worker_id: str) -> int:
+        """Scale shard size relative to cluster mean speed, clamped to [0.25x, 4x] base."""
+        if not self.adaptive_shards:
+            return self.shard_size
+        with self._workers_lock:
+            rate = self._worker_rates.get(worker_id)
+            if rate is None or not self._worker_rates:
+                return self.shard_size
+            mean_rate = sum(self._worker_rates.values()) / len(self._worker_rates)
+        if mean_rate <= 0:
+            return self.shard_size
+        ratio = max(0.25, min(4.0, rate / mean_rate))
+        scaled = int(round(self.shard_size * ratio))
+        # Round to a multiple of batch_size so workers execute full efficient batches.
+        if self.batch_size > 0 and scaled > self.batch_size:
+            scaled = max(self.batch_size, (scaled // self.batch_size) * self.batch_size)
+        return max(1, scaled)
 
     @property
     def address(self) -> Tuple[str, int]:
@@ -688,9 +758,14 @@ class SamplingWorkerClient:
         data = json.loads(body.decode("utf-8"))
         return bool(data.get("done")), data.get("task")
 
-    def submit_result(self, shard_id: int, lines: Sequence[str]) -> Dict[str, Any]:
-        qs = urllib.parse.urlencode({"shard_id": shard_id})
+    def submit_result(
+        self, shard_id: int, lines: Sequence[str], throughput: Optional[float] = None
+    ) -> Dict[str, Any]:
+        qs = urllib.parse.urlencode({"shard_id": shard_id, "worker_id": self.worker_id})
         payload = "\n".join(lines).encode("utf-8")
+        extra_headers = {"X-Sample-Count": str(len(lines))}
+        if throughput is not None and math.isfinite(throughput) and throughput > 0:
+            extra_headers["X-Throughput"] = f"{throughput:.2f}"
         status, _hdrs, body = _http_request(
             self.coordinator_url,
             "POST",
@@ -699,7 +774,7 @@ class SamplingWorkerClient:
             content_type="text/plain; charset=utf-8",
             token=self.auth_token,
             timeout=self.timeout,
-            extra_headers={"X-Sample-Count": str(len(lines))},
+            extra_headers=extra_headers,
         )
         if status != 200:
             raise RuntimeError(f"POST /result failed ({status}): {body.decode('utf-8', 'replace')}")
@@ -758,16 +833,19 @@ class SamplingWorkerClient:
                 f"Generating shard #{shard_id} ({task['num_samples']:,} samples)...",
                 component="worker",
             )
+            t_gen = time.monotonic()
             try:
                 lines = list(generator_fn(task))
             except Exception:
                 self.release_shard(shard_id)
                 raise
+            elapsed_gen = max(1e-6, time.monotonic() - t_gen)
+            rate = len(lines) / elapsed_gen
 
             submitted = False
             for attempt in range(submit_retries + 1):
                 try:
-                    self.submit_result(shard_id, lines)
+                    self.submit_result(shard_id, lines, throughput=rate)
                     submitted = True
                     break
                 except (urllib.error.URLError, RuntimeError, OSError) as exc:
@@ -902,6 +980,7 @@ class TrainingCoordinatorServer:
         auth_token: Optional[str] = None,
         max_payload_bytes: int = DEFAULT_MAX_TENSOR_BYTES,
         start_step: int = 0,
+        compress: bool = False,
     ):
         if total_iters <= 0:
             raise ValueError(f"total_iters must be positive (got {total_iters}).")
@@ -913,6 +992,7 @@ class TrainingCoordinatorServer:
         self.job_id = uuid.uuid4().hex
         self.config = dict(config)
         self.total_iters = total_iters
+        self.compress = bool(compress)
         self.auth_token = _normalize_token(auth_token)
         self.max_payload_bytes = max_payload_bytes
 
@@ -1106,7 +1186,10 @@ class TrainingCoordinatorServer:
             if self._cached_weights_frame is None:
                 weights = self._get_weights()
                 self._cached_weights_frame = pack_arrays(
-                    weights, require_finite=True, max_payload_bytes=self.max_payload_bytes
+                    weights,
+                    compress=self.compress,
+                    require_finite=True,
+                    max_payload_bytes=self.max_payload_bytes,
                 )
             return self._cached_weights_frame
 
@@ -1138,7 +1221,9 @@ class TrainingCoordinatorServer:
             for name, arr in weights:
                 payload_items.append((f"w:{name}", np.asarray(arr, dtype=np.float32)))
 
-        payload = pack_arrays(payload_items, max_payload_bytes=self.max_payload_bytes)
+        payload = pack_arrays(
+            payload_items, compress=self.compress, max_payload_bytes=self.max_payload_bytes
+        )
         meta = {
             "done": False,
             "step": step,
@@ -1349,6 +1434,12 @@ def add_lan_coordinator_args(
             dest="lan_lease_seconds",
             help=f"Seconds before an uncompleted shard is reassigned (default: {DEFAULT_LEASE_SECONDS:g}).",
         )
+        group.add_argument(
+            "--lan-adaptive-shards",
+            action="store_true",
+            dest="lan_adaptive_shards",
+            help="Dynamically size sampling shards based on each worker's measured throughput.",
+        )
     if include_training:
         group.add_argument(
             "--lan-min-workers",
@@ -1356,6 +1447,12 @@ def add_lan_coordinator_args(
             default=1,
             dest="lan_min_workers",
             help="Number of worker gradient submissions aggregated per step (default: 1).",
+        )
+        group.add_argument(
+            "--lan-compress",
+            action="store_true",
+            dest="lan_compress",
+            help="Compress LAN weight/gradient binary frames with zlib (helps slower links).",
         )
 
 
