@@ -220,6 +220,8 @@ All acceleration modes keep `models.py` and default training parameters unchange
 | --- | --- | --- |
 | `--auto-batch-size` | off | Detect local GPU VRAM (`nvidia-smi`) & RAM and auto-pick the largest safe power-of-two batch size |
 | `--xla` | off | Enable TensorFlow XLA JIT compilation (`global_jit_level=ON_1`) |
+| `--no-tf32` | off | Disable TensorFloat-32 (TF32) execution on Ampere/Ada+ GPUs (checkpoints always stay FP32) |
+| `--no-grad-packing` | off | Disable fused flat-buffer gradient packing during multi-device reduction |
 | `--no-fast-conv` | off | Disable native `NCW` Conv1D layout on GPU towers (fallback to `NWC` transposes) |
 | `--eval-every` | `100` | (`train.py`) Run sample/JSD eval every N iterations (raise to `1000+` for much faster training) |
 | `--plot-every` | `100` | (`train.py`) Flush `log.pkl`/plots every N iterations |
@@ -276,6 +278,8 @@ python3 train.py -i data/train.txt -o output \
 ```
 
 > **Tip:** Default `--cpu-weight 0.25` assigns only 20% of each batch to the CPU (`0.25 / (1.0 + 0.25)`). Raise `--cpu-weight` (e.g. `0.9`), set `--cpu-threads` to match your core/thread count, and increase `--batch-size` for higher utilization. If the GPU starts waiting on the CPU, step `--cpu-weight` down slightly (e.g. `0.5`).
+>
+> **Single-GPU-First Training Recommendation:** Because PassGAN is a small 1D ResNet (`layer_dim=128`, `seq_length=10–12`), **single GPU (`--device gpu`) is faster than `--device multi-gpu` in real-world benchmarks**—cross-GPU PCIe synchronization outweighs extra compute even with fused gradient packing, colocated gradients, and per-GPU dataset replication. Use `--device gpu` (with `--xla --eval-every 1000 --plot-every 1000 --no-plots`) as your primary training setup, and reserve `--device multi-gpu` for very large batches (`512`–`1024+`) or NVLink systems. On multi-GPU machines, running **independent training runs or sample shards in parallel** (`CUDA_VISIBLE_DEVICES=0` and `CUDA_VISIBLE_DEVICES=1`) gives higher total throughput than synchronizing one `tf.Session`.
 >
 > **Sampling Performance Note:** On machines with a GPU, `sample.py` generates passwords **faster with GPU only** (`--device gpu` or `--device multi-gpu`) than with combined CPU+GPU (`--device all`), because each batch synchronizes all towers and the GPU ends up waiting for the slower CPU tower and host/device transfers.
 >
@@ -345,8 +349,7 @@ All CLIs (`sample.py`, `train.py`, `cluster.py`, `data/clean.py`) report live, c
 | `--no-color` | off | Disable ANSI console colors (also respects `NO_COLOR` env var) |
 | `--verbose` | off | Print extra `DEBUG` messages (e.g., shard assignments, weight syncs) |
 
-```bash
-python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
+```basapython3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
     --device gpu --batch-size 4096 -n 10000000 -o gen_passwords.txt \
     --log-file logs/sample.log
 
@@ -356,13 +359,13 @@ python3 train.py -i data/train.txt -o output \
 
 ## Running Unit Tests
 
-Tests use Python's standard `unittest` framework (**86 tests** across 9 modules under `tests/`):
+Tests use Python's standard `unittest` framework (**89 tests** across 9 modules under `tests/`):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Tests cover dataset streaming/filtering, low-RAM `uint8`/disk-backed `memmap` encoding and reservoir sampling, persistent cache reload and `--resume` / `run_params.txt` / `training_state.json` validation, `nvidia-smi` VRAM parsing and `--auto-batch-size` tuning, lean n-gram count tables, character map compatibility (including all included pretrained models), `data/clean.py`, `tflib` helpers/parameter aliasing/plot state resume, layer initialization/masking, compute planning/batch splitting/memory guards, live loopback LAN sampling and training coordinators with adaptive shard sizing, payload compression, auth, and fault recovery, colorful logging and ANSI-stripped logfile output, and CLI argument validation. When `tensorflow` is installed, 5 conditional integration tests also verify `batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, pretrained checkpoint restoration, and end-to-end training resume.
+Tests cover dataset streaming/filtering, low-RAM `uint8`/disk-backed `memmap` encoding and reservoir sampling, persistent cache reload and `--resume` / `run_params.txt` / `training_state.json` validation, `nvidia-smi` VRAM parsing and `--auto-batch-size` tuning, lean n-gram count tables, character map compatibility (including all included pretrained models), `data/clean.py`, `tflib` helpers/parameter aliasing/plot state resume, layer initialization/masking, compute planning/batch splitting/memory guards, mocked multi-GPU optimizations (fused flat-buffer gradient packing, `IndexedSlices` scaling, `colocate_gradients_with_ops=True`, per-tower dataset inputs, TF32, and `force_gpu_compatible`), live loopback LAN sampling and training coordinators with adaptive shard sizing, payload compression, auth, and fault recovery, colorful logging and ANSI-stripped logfile output, and CLI argument validation. When `tensorflow` is installed, 5 conditional integration tests also verify `batch_size=1`, 3D `Linear`, masked/weightnorm `Conv1D`, multi-CPU towers, pretrained checkpoint restoration, and end-to-end training resume.
 
 ## Typical Hash-Cracking Workflow
 

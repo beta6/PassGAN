@@ -63,6 +63,8 @@ class ComputeConfig:
     gpu_memory_fraction: Optional[float] = None
     fast_gpu_conv: bool = True
     xla_jit: bool = False
+    tf32: bool = True
+    pack_gradients: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -583,6 +585,41 @@ def make_device_setter(tower_device: str, ps_device: str) -> Callable[[Any], str
     return _assign
 
 
+def configure_tf32(enable: bool = True) -> bool:
+    """Toggle TensorFloat-32 execution for FP32 matmul/conv on Ampere+ GPUs.
+
+    Keeps all model variables and checkpoints in pure ``float32``. Returns True
+    if the active TensorFlow runtime accepted the setting, else False.
+    """
+    try:
+        import tensorflow as tf
+    except Exception:
+        return False
+
+    targets = [
+        getattr(getattr(tf, "config", None), "experimental", None),
+        getattr(
+            getattr(getattr(getattr(tf, "compat", None), "v1", None), "config", None),
+            "experimental",
+            None,
+        ),
+    ]
+    for exp in targets:
+        fn = getattr(exp, "enable_tensor_float_32_execution", None)
+        if callable(fn):
+            try:
+                fn(bool(enable))
+                console.info(
+                    f"TensorFloat-32 (TF32) execution {'enabled' if enable else 'disabled'} "
+                    "(checkpoints remain FP32).",
+                    component="compute",
+                )
+                return True
+            except Exception:
+                return False
+    return False
+
+
 def build_session_config(plan: DevicePlan, config: ComputeConfig):
     """Build a ``tf.compat.v1.ConfigProto`` tuned for ``plan`` and ``config``."""
     import tensorflow.compat.v1 as tf
@@ -594,6 +631,9 @@ def build_session_config(plan: DevicePlan, config: ComputeConfig):
         device_count["GPU"] = plan.tf_gpu_device_count
 
     gpu_options = tf.GPUOptions(allow_growth=config.gpu_memory_growth)
+    if plan.num_gpus > 0:
+        # Allow TensorFlow to treat host-pinned buffers as GPU-compatible for faster H2D DMA.
+        gpu_options.force_gpu_compatible = True
     if config.gpu_memory_fraction is not None:
         gpu_options.per_process_gpu_memory_fraction = config.gpu_memory_fraction
 
@@ -613,12 +653,48 @@ def build_session_config(plan: DevicePlan, config: ComputeConfig):
     return cfg_proto
 
 
+def _is_packable_dense_tensor(tensor: Any, tf_mod: Any) -> bool:
+    """Return True if ``tensor`` is a dense floating tensor with a fully static shape."""
+    if tensor is None:
+        return False
+    # Reject IndexedSlices or sparse tensors (they lack a dense static shape).
+    if hasattr(tensor, "indices") and hasattr(tensor, "values"):
+        return False
+    shape = getattr(tensor, "shape", None)
+    if shape is None:
+        return False
+    is_fully_defined = getattr(shape, "is_fully_defined", None)
+    if callable(is_fully_defined) and not is_fully_defined():
+        return False
+    dtype = getattr(tensor, "dtype", None)
+    is_floating = getattr(dtype, "is_floating", None)
+    if is_floating is None:
+        return dtype in (getattr(tf_mod, "float32", None), getattr(tf_mod, "float64", None))
+    return bool(is_floating)
+
+
+def _tensor_num_elements(tensor: Any) -> int:
+    dims = tensor.shape.as_list() if hasattr(tensor.shape, "as_list") else list(tensor.shape)
+    total = 1
+    for d in dims:
+        total *= int(d)
+    return total
+
+
 def average_gradients(
     tower_grads: Sequence[Sequence[Tuple[Any, Any]]],
     tower_weights: Optional[Sequence[float]] = None,
     reduce_device: str = "/CPU:0",
+    pack_tensors: bool = True,
+    tower_devices: Optional[Sequence[str]] = None,
 ) -> List[Tuple[Any, Any]]:
-    """Compute weighted average of gradients across towers without losing None grads."""
+    """Compute weighted average of gradients across towers without losing None grads.
+
+    When ``pack_tensors=True`` and multiple dense same-dtype gradients exist, each
+    tower flattens them into one contiguous 1D buffer before cross-device reduction.
+    On small models like PassGAN this turns dozens of tiny PCIe transfers and
+    ``tf.add_n`` launches into a single fused transfer and single reduction kernel.
+    """
     if not tower_grads:
         raise ValueError("tower_grads must be non-empty.")
     if len(tower_grads) == 1:
@@ -626,34 +702,125 @@ def average_gradients(
 
     import tensorflow.compat.v1 as tf
 
+    num_towers = len(tower_grads)
     if tower_weights is None:
-        raw_weights = [1.0] * len(tower_grads)
+        raw_weights = [1.0] * num_towers
     else:
-        if len(tower_weights) != len(tower_grads):
+        if len(tower_weights) != num_towers:
             raise ValueError("tower_weights length must match tower_grads length.")
         raw_weights = [float(w) for w in tower_weights]
+
+    if tower_devices is not None and len(tower_devices) != num_towers:
+        raise ValueError("tower_devices length must match tower_grads length.")
 
     total_w = sum(raw_weights)
     if total_w <= 0:
         raise ValueError("Sum of tower_weights must be positive.")
     norm_weights = [w / total_w for w in raw_weights]
+    equal_weights = all(abs(w - norm_weights[0]) <= 1e-9 for w in norm_weights)
 
-    averaged: List[Tuple[Any, Any]] = []
+    entries = list(zip(*tower_grads))
+    result: List[Optional[Tuple[Any, Any]]] = [None] * len(entries)
+
+    # Identify dense tensors sharing the same dtype across every tower for fused packing.
+    pack_groups: dict[Any, List[int]] = {}
+    if pack_tensors:
+        for idx, grad_and_vars in enumerate(entries):
+            grads = [g for g, _v in grad_and_vars]
+            if all(_is_packable_dense_tensor(g, tf) for g in grads):
+                dtypes = {g.dtype for g in grads}
+                if len(dtypes) == 1:
+                    dt = next(iter(dtypes))
+                    pack_groups.setdefault(dt, []).append(idx)
+
+    packed_indices: set[int] = set()
+    for dt, group_indices in pack_groups.items():
+        if len(group_indices) < 2:
+            continue
+        packed_indices.update(group_indices)
+        orig_shapes = [
+            entries[idx][0][0].shape.as_list()
+            if hasattr(entries[idx][0][0].shape, "as_list")
+            else list(entries[idx][0][0].shape)
+            for idx in group_indices
+        ]
+        sizes = [_tensor_num_elements(entries[idx][0][0]) for idx in group_indices]
+
+        # Flatten locally on each tower so only ONE contiguous buffer crosses PCIe per tower.
+        flat_per_tower = []
+        for t_idx in range(num_towers):
+            tower_dev = tower_devices[t_idx] if tower_devices is not None else None
+            ctx = tf.device(tower_dev) if tower_dev is not None else _nullcontext()
+            with ctx:
+                flat_parts = [
+                    tf.reshape(entries[idx][t_idx][0], [-1]) for idx in group_indices
+                ]
+                flat_per_tower.append(tf.concat(flat_parts, axis=0))
+
+        with tf.device(reduce_device):
+            if equal_weights:
+                summed = tf.add_n(flat_per_tower)
+                reduced = summed * tf.cast(norm_weights[0], dt)
+            else:
+                weighted_flats = [
+                    tf.cast(w, dt) * flat for flat, w in zip(flat_per_tower, norm_weights)
+                ]
+                reduced = tf.add_n(weighted_flats)
+
+            unpacked = tf.split(reduced, sizes, axis=0)
+            for idx, flat_grad, shape in zip(group_indices, unpacked, orig_shapes):
+                var = entries[idx][0][1]
+                result[idx] = (tf.reshape(flat_grad, shape), var)
+
+    # Fallback element-by-element reduction for unpacked entries (None, sparse, or singletons).
     with tf.device(reduce_device):
-        for grad_and_vars in zip(*tower_grads):
+        for idx, grad_and_vars in enumerate(entries):
+            if idx in packed_indices:
+                continue
             var = grad_and_vars[0][1]
-            weighted_terms = [
-                tf.cast(w, grad.dtype) * grad
+            present = [
+                (grad, w)
                 for (grad, _v), w in zip(grad_and_vars, norm_weights)
                 if grad is not None
             ]
-            if not weighted_terms:
-                averaged.append((None, var))
-            elif len(weighted_terms) == 1:
-                averaged.append((weighted_terms[0], var))
+            if not present:
+                result[idx] = (None, var)
+            elif len(present) == 1:
+                grad, w = present[0]
+                result[idx] = (_scale_gradient(grad, w, tf), var)
+            elif equal_weights and len(present) == num_towers and all(
+                not (hasattr(g, "indices") and hasattr(g, "values")) for g, _w in present
+            ):
+                summed = tf.add_n([g for g, _w in present])
+                result[idx] = (summed * tf.cast(norm_weights[0], summed.dtype), var)
             else:
-                averaged.append((tf.add_n(weighted_terms), var))
-    return averaged
+                weighted_terms = [
+                    _scale_gradient(grad, w, tf) for grad, w in present
+                ]
+                result[idx] = (tf.add_n(weighted_terms), var)
+
+    return [item for item in result if item is not None]
+
+
+def _scale_gradient(grad: Any, weight: float, tf_mod: Any) -> Any:
+    """Scale a dense Tensor or IndexedSlices gradient by a scalar weight."""
+    if hasattr(grad, "indices") and hasattr(grad, "values"):
+        scaled_values = tf_mod.cast(weight, grad.values.dtype) * grad.values
+        indexed_cls = getattr(tf_mod, "IndexedSlices", None)
+        if indexed_cls is not None:
+            return indexed_cls(scaled_values, grad.indices, getattr(grad, "dense_shape", None))
+        return grad
+    return tf_mod.cast(weight, grad.dtype) * grad
+
+
+class _nullcontext:
+    """Minimal no-op context manager for optional tf.device scopes."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: Any) -> bool:
+        return False
 
 
 def build_multi_device_sample_graph(
@@ -707,6 +874,8 @@ def build_multi_device_train_graph(
     plan: DevicePlan,
     fast_gpu_conv: bool = True,
     real_inputs_tensor=None,
+    tower_real_inputs_tensors: Optional[Sequence[Any]] = None,
+    pack_gradients: bool = True,
 ):
     """Build a single- or multi-device WGAN-GP training graph preserving model names.
 
@@ -722,6 +891,7 @@ def build_multi_device_train_graph(
         if count > 0
     ]
     tower_sizes = [count for _dev, count in active_alloc]
+    tower_devices = [dev.name for dev, _count in active_alloc]
     alloc_str = ", ".join(f"{d.name}={c}" for d, c in active_alloc)
     console.info(
         f"Building WGAN-GP training graph across {len(active_alloc)} tower(s): "
@@ -729,23 +899,31 @@ def build_multi_device_train_graph(
         component="compute",
     )
 
-    if real_inputs_tensor is not None:
-        real_inputs_discrete = real_inputs_tensor
+    if tower_real_inputs_tensors is not None:
+        if len(tower_real_inputs_tensors) != len(active_alloc):
+            raise ValueError(
+                f"tower_real_inputs_tensors length ({len(tower_real_inputs_tensors)}) "
+                f"must match active tower count ({len(active_alloc)})."
+            )
+        real_inputs_discrete = tower_real_inputs_tensors[0]
+        real_splits = list(tower_real_inputs_tensors)
     else:
-        real_inputs_discrete = tf.placeholder(
-            tf.int32, shape=[batch_size, seq_length], name="real_inputs_discrete"
-        )
+        if real_inputs_tensor is not None:
+            real_inputs_discrete = real_inputs_tensor
+        else:
+            real_inputs_discrete = tf.placeholder(
+                tf.int32, shape=[batch_size, seq_length], name="real_inputs_discrete"
+            )
+        if len(active_alloc) == 1:
+            real_splits = [real_inputs_discrete]
+        else:
+            with tf.device(plan.ps_device):
+                real_splits = tf.split(real_inputs_discrete, tower_sizes, axis=0)
     gen_opt = tf.train.AdamOptimizer(
         learning_rate=learning_rate, beta1=0.5, beta2=0.9
     )
     disc_opt = tf.train.AdamOptimizer(
         learning_rate=learning_rate, beta1=0.5, beta2=0.9
-    )
-
-    real_splits = (
-        [real_inputs_discrete]
-        if len(active_alloc) == 1
-        else tf.split(real_inputs_discrete, tower_sizes, axis=0)
     )
 
     tower_gen_grads = []
@@ -784,7 +962,9 @@ def build_multi_device_train_graph(
             disc_interpolates = models.Discriminator(
                 interpolates, seq_length, layer_dim, vocab_size
             )
-            gradients = tf.gradients(disc_interpolates, [interpolates])[0]
+            gradients = tf.gradients(
+                disc_interpolates, [interpolates], colocate_gradients_with_ops=True
+            )[0]
             slopes = tf.sqrt(tf.reduce_sum(tf.square(gradients), axis=[1, 2]) + 1e-12)
             gradient_penalty = tf.reduce_mean((slopes - 1.0) ** 2)
             disc_cost_part += lamb * gradient_penalty
@@ -793,8 +973,13 @@ def build_multi_device_train_graph(
                 gen_params = lib.params_with_name("Generator")
                 disc_params = lib.params_with_name("Discriminator")
 
-            gen_gvs = gen_opt.compute_gradients(gen_cost_part, var_list=gen_params)
-            disc_gvs = disc_opt.compute_gradients(disc_cost_part, var_list=disc_params)
+            # Colocate backward ops with forward ops to avoid cross-GPU PCIe ping-pong.
+            gen_gvs = gen_opt.compute_gradients(
+                gen_cost_part, var_list=gen_params, colocate_gradients_with_ops=True
+            )
+            disc_gvs = disc_opt.compute_gradients(
+                disc_cost_part, var_list=disc_params, colocate_gradients_with_ops=True
+            )
 
             tower_gen_grads.append(gen_gvs)
             tower_disc_grads.append(disc_gvs)
@@ -806,8 +991,20 @@ def build_multi_device_train_graph(
     weights = [s / total_items for s in tower_sizes]
 
     with tf.device(plan.ps_device):
-        gen_gvs_avg = average_gradients(tower_gen_grads, weights, plan.ps_device)
-        disc_gvs_avg = average_gradients(tower_disc_grads, weights, plan.ps_device)
+        gen_gvs_avg = average_gradients(
+            tower_gen_grads,
+            weights,
+            plan.ps_device,
+            pack_tensors=pack_gradients,
+            tower_devices=tower_devices,
+        )
+        disc_gvs_avg = average_gradients(
+            tower_disc_grads,
+            weights,
+            plan.ps_device,
+            pack_tensors=pack_gradients,
+            tower_devices=tower_devices,
+        )
         disc_cost = (
             tower_disc_costs[0]
             if len(tower_disc_costs) == 1
@@ -917,6 +1114,18 @@ def add_compute_args(parser: argparse.ArgumentParser) -> None:
         dest="xla",
         help="Enable TensorFlow XLA JIT compilation (can accelerate small Conv1D models on GPU).",
     )
+    group.add_argument(
+        "--no-tf32",
+        action="store_true",
+        dest="no_tf32",
+        help="Disable TensorFloat-32 (TF32) execution on Ampere+ GPUs (use strict FP32).",
+    )
+    group.add_argument(
+        "--no-grad-packing",
+        action="store_true",
+        dest="no_grad_packing",
+        help="Disable fused flat-buffer gradient packing during multi-device reduction.",
+    )
 
 
 def compute_config_from_args(args: argparse.Namespace) -> ComputeConfig:
@@ -933,6 +1142,8 @@ def compute_config_from_args(args: argparse.Namespace) -> ComputeConfig:
         gpu_memory_fraction=getattr(args, "gpu_memory_fraction", None),
         fast_gpu_conv=not getattr(args, "no_fast_conv", False),
         xla_jit=bool(getattr(args, "xla", False)),
+        tf32=not bool(getattr(args, "no_tf32", False)),
+        pack_gradients=not bool(getattr(args, "no_grad_packing", False)),
     )
     validate_compute_config(cfg)
     return cfg
