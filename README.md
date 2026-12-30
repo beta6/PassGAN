@@ -214,6 +214,22 @@ python3 train.py \
 
 All acceleration modes keep `models.py` and default training parameters unchanged. For a complete user-oriented performance and convergence playbook, see **[TUNING.md](TUNING.md)**.
 
+> **⚠️ Performance Warning — One Powerful Single GPU Beats Distributed Training for PassGAN**
+>
+> Due to the **nature of the PassGAN model**, **a single powerful NVIDIA GPU (`--device gpu`) is consistently faster than `--device multi-gpu`, `--device all` (CPU+GPU), `--device multi-cpu`, and multi-computer LAN training** on almost every dictionary and hardware setup.
+>
+> **Why?** PassGAN is a **tiny 1D ResNet** (`layer_dim=128`, `seq_length=10–12`, only ~1M parameters per network), while default WGAN-GP training runs **`200,000 × (10 critic + 1 generator) = 2,200,000` tiny synchronous updates** (each critic step executes `1× Generator` + `3× Discriminator` + double backpropagation). Every single update finishes its GPU math in **sub-millisecond to low-millisecond time** — meaning PassGAN is **latency- and synchronization-bound, NOT compute-bound**.
+>
+> | Mode | Why it is usually slower than `--device gpu` | When it still makes sense |
+> | --- | --- | --- |
+> | **`--device gpu` (Recommended)** | No cross-device barrier, no PCIe gradient exchange, weights/Adam slots and compact datasets (`<= 256 MiB`) stay in one GPU's VRAM, plus TF32 and native `NCW` Conv1D. | **Best choice for almost all training and fast single-GPU sampling.** |
+> | **`--device multi-gpu`** | Even with fused flat-buffer gradient packing, colocated gradients, and per-GPU dataset replication, cross-GPU PCIe copy + stream synchronization latency exceeds the compute saved on a tiny Conv1D model. | Very large global batches (`512`–`1024+`), NVLink rigs, or `sample.py` when batch size saturates each GPU. (For training on multi-GPU hosts, **running separate experiments in parallel** via `CUDA_VISIBLE_DEVICES=0` / `1` beats synchronizing one `tf.Session`.) |
+> | **`--device all` (CPU+GPU)** | Synchronous barriers force the fast GPU to **wait for the much slower CPU tower** and host↔device PCIe transfers on every step, pulling GPU utilization down. | Only for experimentation when GPU compute is unavailable or heavily constrained. |
+> | **`--device multi-cpu`** | CPUs have orders of magnitude lower throughput than modern GPUs for Conv1D + double-backprop; adding logical CPU towers also introduces gradient-averaging overhead and risks thread/cache contention. | Machines with **no NVIDIA GPU** (always prefer a single GPU if you have one). |
+> | **LAN Training (`cluster.py`)** | Network round-trips and HTTP weight/gradient transfers are orders of magnitude slower than the millisecond-scale step time of a small ResNet. | Distributed **experiments** or when pooling machines that have no single strong GPU. (By contrast, **LAN sampling** in `sample.py` *scales well* because shards are independent and require no per-step gradient sync.) |
+>
+> **Bottom line:** For **training**, invest in **one strong GPU** (`--device gpu --xla --eval-every 1000 --plot-every 1000 --no-plots`) instead of splitting a single run across multiple GPUs, CPUs, or LAN nodes. For **massive password generation (`sample.py`)**, GPU-only or independent LAN sampling shards scale cleanly because there are no gradients to synchronize.
+
 ### Compute Device Flags (`sample.py`, `train.py`, `cluster.py`)
 
 | Flag | Default | Description |
@@ -278,8 +294,6 @@ python3 train.py -i data/train.txt -o output \
 ```
 
 > **Tip:** Default `--cpu-weight 0.25` assigns only 20% of each batch to the CPU (`0.25 / (1.0 + 0.25)`). Raise `--cpu-weight` (e.g. `0.9`), set `--cpu-threads` to match your core/thread count, and increase `--batch-size` for higher utilization. If the GPU starts waiting on the CPU, step `--cpu-weight` down slightly (e.g. `0.5`).
->
-> **Single-GPU-First Training Recommendation:** Because PassGAN is a small 1D ResNet (`layer_dim=128`, `seq_length=10–12`), **single GPU (`--device gpu`) is faster than `--device multi-gpu` in real-world benchmarks**—cross-GPU PCIe synchronization outweighs extra compute even with fused gradient packing, colocated gradients, and per-GPU dataset replication. Use `--device gpu` (with `--xla --eval-every 1000 --plot-every 1000 --no-plots`) as your primary training setup, and reserve `--device multi-gpu` for very large batches (`512`–`1024+`) or NVLink systems. On multi-GPU machines, running **independent training runs or sample shards in parallel** (`CUDA_VISIBLE_DEVICES=0` and `CUDA_VISIBLE_DEVICES=1`) gives higher total throughput than synchronizing one `tf.Session`.
 >
 > **Sampling Performance Note:** On machines with a GPU, `sample.py` generates passwords **faster with GPU only** (`--device gpu` or `--device multi-gpu`) than with combined CPU+GPU (`--device all`), because each batch synchronizes all towers and the GPU ends up waiting for the slower CPU tower and host/device transfers.
 >
