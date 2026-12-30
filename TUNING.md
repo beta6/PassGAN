@@ -15,7 +15,9 @@ python3 -c "import compute; print(compute.detect_hardware())"
 On a small model/dictionary, most wall time was spent on **overhead**, not math:
 
 - **GPU parameter server (`ps_device="/GPU:0"`, automatic)**: Keeps model weights and Adam slots in VRAM instead of bouncing them across PCIe to `/CPU:0` in `--device multi-gpu` and `--device all` modes (previously the biggest hidden bottleneck!).
-- **Zero-copy GPU-resident dataset (automatic for `<= 256 MiB`)**: A 100k-line wordlist is only **~1 MiB** as `uint8`. On GPU runs, PassGAN stores it directly in a non-trainable GPU variable (excluded from checkpoints!) and gathers random batches on-device with **zero `feed_dict` and zero PCIe transfers per step**. Opt out with `--no-resident-gpu`.
+- **Zero-copy GPU-resident dataset (automatic for `<= 256 MiB`)**: A 100k-line wordlist is only **~1 MiB** as `uint8`. On GPU runs, PassGAN stores it directly in a non-trainable GPU variable (replicated per GPU tower on multi-GPU, excluded from checkpoints!) and gathers random batches on-device with **zero `feed_dict` and zero PCIe transfers per step**. Opt out with `--no-resident-gpu`.
+- **TensorFloat-32 (TF32) & host-pinned DMA (automatic on GPU)**: Enables TF32 execution on Ampere/Ada+ GPUs (e.g., RTX 30xx/40xx) while keeping all weights/checkpoints pure `float32`, and sets `force_gpu_compatible=True` for faster host→device copies. Opt out of TF32 with `--no-tf32` if strict FP32 is required.
+- **Colocated backprop & fused gradient packing (automatic)**: Passes `colocate_gradients_with_ops=True` to WGAN-GP penalty and optimizer gradients so backward ops stay on each tower, and packs dense gradients into one contiguous flat buffer per tower before cross-device reduction (opt out with `--no-grad-packing`).
 - **Native GPU `NCW` Conv1D (automatic on GPU)**: Eliminates `2 × 44 = 88` unnecessary `tf.transpose` ops per critic step (forward + double-backprop) while keeping CPU towers safe on `NWC` and checkpoint shapes unchanged. Use `--no-fast-conv` only to debug.
 - **Live speed diagnostic**: Prints measured `ms/iter`, `iter/s`, and estimated remaining wall time right after warmup (and warns loudly if TensorFlow fell back to CPU-only!).
 - **Compiled `make_callable` + async critic steps (automatic)**: Eliminates per-step `feed_dict` hashing across ~2.2M calls and removes `critic_iters - 1` GPU→CPU scalar syncs per iteration.
@@ -42,7 +44,7 @@ python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
     --device gpu --auto-batch-size -n 10000000 -o gen_passwords.txt
 
 # Auto-tuned training (default stays 64 unless --auto-batch-size is passed)
-python3 train.py -i data/train.txt -o output \
+ipython3 train.py -i data/train.txt -o output \
     --device gpu --auto-batch-size
 ```
 
@@ -66,6 +68,8 @@ python3 sample.py \
 
 ### B. Multi-GPU Workstation
 
+> **Single-GPU-First Recommendation:** For PassGAN's small 1D ResNet (`layer_dim=128`, `seq_length=10–12`), **single GPU (`--device gpu`) consistently beats `--device multi-gpu` in training speed** because cross-GPU PCIe synchronization dominates even with fused gradient packing, colocated gradients, and per-GPU dataset replication. Prefer `--device gpu` for single training runs; use `--device multi-gpu` only with large global batches (`512`–`1024+`) or NVLink, or run **parallel independent jobs** pinned with `CUDA_VISIBLE_DEVICES=0` and `CUDA_VISIBLE_DEVICES=1`.
+
 Total `--batch-size` is split across active GPUs, so 2 GPUs generally support ~2× the single-GPU batch size:
 
 ```bash
@@ -73,9 +77,11 @@ Total `--batch-size` is split across active GPUs, so 2 GPUs generally support ~2
 python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
     --device multi-gpu --auto-batch-size -n 50000000 -o gen_passwords.txt
 
-# Multi-GPU training
+# Multi-GPU training (test against --device gpu with your batch size to verify speedup)
 python3 train.py -i data/train.txt -o output \
-    --device multi-gpu --batch-size 128 --gpu-memory-fraction 0.9
+    --device multi-gpu --batch-size 1024 --xla \
+    --eval-every 1000 --plot-every 1000 --no-plots \
+    --gpu-memory-fraction 0.9
 ```
 
 ### C. CPU-Only / Multi-CPU
@@ -206,6 +212,8 @@ Speed isn't everything—keep an eye on generation quality:
 | `sample.py` feels slow on GPU | Use `--device gpu` (not `all`) and raise `--batch-size` with `--flush-every 500` |
 | High RAM usage when loading wordlist | Pass `--storage disk --jsd-sample-size 100000` |
 | LAN worker finishes much slower than others | Enable `--lan-adaptive-shards` on sampling coordinator; check `--lan-compress` on Wi-Fi |
+| `multi-gpu` slower than `gpu` | Expected on small Conv1D models without NVLink. Use `--device gpu` (fastest), raise `--batch-size` (`512`–`1024+`), or run independent jobs per GPU via `CUDA_VISIBLE_DEVICES=0/1` |
+| Want strict FP32 or unpacked grad reduction | Pass `--no-tf32` (disables TF32 on Ampere/Ada+) or `--no-grad-packing` (disables fused flat-buffer gradient packing) |
 | Want to double-check what a run used | Open `<output-dir>/run_params.txt` or `<output-dir>/training_state.json` |
 
 ## 9. 20 Optimized & Commented Command-Line Examples
@@ -264,14 +272,15 @@ python3 train.py \
     --log-file logs/train_laptop.log
 ```
 
-### 5. Multi-GPU Server (2×–4× GPUs) — High-Throughput Training
+### 5. Multi-GPU Server (2×–4× GPUs) — Large-Batch Training (Compare vs `--device gpu`)
 ```bash
-# Places parameters & Adam slots on /GPU:0 (no CPU PCIe bounce) and splits batch across GPUs.
-# Use --batch-size 256 on 2 GPUs or 512 on 4 GPUs; --no-fast-conv is only for debugging.
+# Uses fused flat-buffer gradient packing, colocated backprop, TF32, and per-GPU dataset cache.
+# Note: on small models without NVLink, --device gpu is often faster—always benchmark ms/iter!
+# Pass --no-grad-packing or --no-tf32 only to debug numerical/placement issues.
 python3 train.py \
     -i data/big_train.txt -o out_multigpu \
     --device multi-gpu --no-gpu-memory-growth --xla \
-    --batch-size 256 --storage auto \
+    --batch-size 1024 --storage auto \
     --eval-every 1000 --plot-every 1000 --no-plots \
     --save-every 5000 --iters 200000 \
     --log-file logs/train_multigpu.log

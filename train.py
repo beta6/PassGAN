@@ -65,6 +65,8 @@ _RUN_PARAM_TYPES: Dict[str, type] = {
     "fast_gpu_conv": bool,
     "no_fast_conv": bool,
     "xla": bool,
+    "no_tf32": bool,
+    "no_grad_packing": bool,
     "eval_every": int,
     "plot_every": int,
     "no_plots": bool,
@@ -731,6 +733,8 @@ def _train_lan_coordinator(
         lamb=args.lamb,
         learning_rate=args.learning_rate,
         plan=plan,
+        fast_gpu_conv=cfg.fast_gpu_conv,
+        pack_gradients=cfg.pack_gradients,
     )
     gen_params = graph["gen_params"]
     disc_params = graph["disc_params"]
@@ -1124,6 +1128,8 @@ def train(args: argparse.Namespace) -> None:
 
         plan = compute.resolve_devices(cfg)
         console.info(plan.summary(), component="compute")
+        if plan.num_gpus > 0:
+            compute.configure_tf32(cfg.tf32)
 
         if args.seed is not None:
             console.info(f"Using deterministic seed: {args.seed}", component="train")
@@ -1134,8 +1140,8 @@ def train(args: argparse.Namespace) -> None:
         lib.delete_param_aliases()
         tf.reset_default_graph()
 
-        # Place compact datasets (e.g., 100k passwords = 1 MiB) directly on /GPU:0 so
-        # training executes with ZERO feed_dict / PCIe host-to-device copies per step.
+        # Place compact datasets (e.g., 100k passwords = 1 MiB) directly on each GPU tower
+        # so training executes with ZERO feed_dict and ZERO cross-GPU PCIe batch copies.
         max_resident_bytes = 256 * 1024 * 1024
         use_resident_gpu = (
             plan.num_gpus > 0
@@ -1143,27 +1149,66 @@ def train(args: argparse.Namespace) -> None:
             and dataset.storage == "memory"
             and dataset.data.nbytes <= max_resident_bytes
         )
-        gpu_dataset_var = None
+        gpu_dataset_vars = []
         real_inputs_tensor = None
+        tower_real_inputs_tensors = None
         if use_resident_gpu:
-            with tf.device("/GPU:0"):
-                gpu_dataset_var = tf.Variable(
-                    dataset.data,
-                    trainable=False,
-                    name="passgan_gpu_dataset_cache",
+            active_alloc = [
+                (dev, count)
+                for dev, count in zip(
+                    plan.devices, compute.split_batch_weighted(args.batch_size, plan.weights)
                 )
-                rand_idx = tf.random.uniform(
-                    shape=[args.batch_size],
-                    minval=0,
-                    maxval=dataset.num_lines,
-                    dtype=tf.int32,
+                if count > 0
+            ]
+            if all(dev.kind == "GPU" for dev, _count in active_alloc):
+                tower_real_inputs_tensors = []
+                for idx, (dev, sub_batch) in enumerate(active_alloc):
+                    with tf.device(dev.name):
+                        var_name = (
+                            "passgan_gpu_dataset_cache"
+                            if idx == 0
+                            else f"passgan_gpu_dataset_cache_t{idx}"
+                        )
+                        ds_var = tf.Variable(
+                            dataset.data,
+                            trainable=False,
+                            name=var_name,
+                        )
+                        gpu_dataset_vars.append(ds_var)
+                        rand_idx = tf.random.uniform(
+                            shape=[sub_batch],
+                            minval=0,
+                            maxval=dataset.num_lines,
+                            dtype=tf.int32,
+                        )
+                        tower_real_inputs_tensors.append(
+                            tf.cast(tf.gather(ds_var, rand_idx), tf.int32)
+                        )
+                console.ok(
+                    f"GPU-resident dataset enabled ({dataset.data.nbytes / (1024 ** 2):.2f} MiB "
+                    f"replicated on {len(gpu_dataset_vars)} GPU tower(s); zero PCIe batch copies).",
+                    component="speed",
                 )
-                real_inputs_tensor = tf.cast(tf.gather(gpu_dataset_var, rand_idx), tf.int32)
-            console.ok(
-                f"GPU-resident dataset enabled ({dataset.data.nbytes / (1024 ** 2):.2f} MiB on /GPU:0; "
-                "zero PCIe copies per step).",
-                component="speed",
-            )
+            else:
+                with tf.device("/GPU:0"):
+                    ds_var = tf.Variable(
+                        dataset.data,
+                        trainable=False,
+                        name="passgan_gpu_dataset_cache",
+                    )
+                    gpu_dataset_vars.append(ds_var)
+                    rand_idx = tf.random.uniform(
+                        shape=[args.batch_size],
+                        minval=0,
+                        maxval=dataset.num_lines,
+                        dtype=tf.int32,
+                    )
+                    real_inputs_tensor = tf.cast(tf.gather(ds_var, rand_idx), tf.int32)
+                console.ok(
+                    f"GPU-resident dataset enabled ({dataset.data.nbytes / (1024 ** 2):.2f} MiB on /GPU:0; "
+                    "zero PCIe copies per step).",
+                    component="speed",
+                )
         elif plan.num_gpus == 0:
             console.warn(
                 "Training on CPU ONLY (no GPU active). For 200,000 iterations this can take 10+ hours; "
@@ -1181,8 +1226,24 @@ def train(args: argparse.Namespace) -> None:
             plan=plan,
             fast_gpu_conv=cfg.fast_gpu_conv,
             real_inputs_tensor=real_inputs_tensor,
+            tower_real_inputs_tensors=tower_real_inputs_tensors,
+            pack_gradients=cfg.pack_gradients,
         )
         console.info(f"Tower batch split: {graph['tower_sizes']}", component="compute")
+        if plan.num_gpus > 1:
+            if cfg.pack_gradients:
+                console.info(
+                    "Multi-GPU fused gradient packing enabled (1 contiguous transfer/tower).",
+                    component="speed",
+                )
+            min_tower = min(graph["tower_sizes"])
+            if min_tower < 256:
+                console.warn(
+                    f"Small per-GPU batch ({min_tower}/tower) on {plan.num_gpus} GPUs: "
+                    "PassGAN is latency/PCIe-bound, so --device gpu or a larger --batch-size "
+                    f"(e.g. {256 * plan.num_gpus}-{512 * plan.num_gpus}) is typically faster.",
+                    component="speed",
+                )
         if plan.num_gpus > 0 and cfg.fast_gpu_conv:
             console.info("GPU Conv1D native NCW layout enabled (zero transpose overhead).", component="speed")
         if plan.num_gpus > 0 and args.eval_every <= 100 and args.iters >= 10000:
@@ -1197,10 +1258,11 @@ def train(args: argparse.Namespace) -> None:
         else:
             lib.plot.reset(args.output_dir)
 
-        # Exclude the non-trainable GPU dataset cache from checkpoints to keep them 100% compatible.
+        # Exclude non-trainable GPU dataset caches from checkpoints to keep them 100% compatible.
+        cache_var_ids = {id(v) for v in gpu_dataset_vars}
         saver_vars = (
-            [v for v in tf.global_variables() if v is not gpu_dataset_var]
-            if gpu_dataset_var is not None
+            [v for v in tf.global_variables() if id(v) not in cache_var_ids]
+            if cache_var_ids
             else None
         )
         model_saver = tf.train.Saver(var_list=saver_vars)
@@ -1237,8 +1299,8 @@ def train(args: argparse.Namespace) -> None:
                         component="ckpt",
                     )
                     model_saver.restore(session, resume_ckpt)
-                    if gpu_dataset_var is not None:
-                        session.run(gpu_dataset_var.initializer)
+                    if gpu_dataset_vars:
+                        session.run([v.initializer for v in gpu_dataset_vars])
                     console.ok(
                         f"Checkpoint restored; continuing from iteration {start_step:,} to {args.iters:,}.",
                         component="ckpt",
@@ -1365,6 +1427,12 @@ def train(args: argparse.Namespace) -> None:
                                 f"({5.0 / dt:.1f} iter/s) | est. remaining {console.format_duration(est_total_s)}",
                                 component="speed",
                             )
+                            if plan.num_gpus > 1:
+                                console.info(
+                                    "Multi-GPU note: compare ms/iter against --device gpu on this small Conv1D model; "
+                                    "cross-GPU PCIe sync can exceed compute gains unless --batch-size is large.",
+                                    component="speed",
+                                )
 
                         if iteration % eval_every == 0 and iteration > 0:
                             t_eval = time.monotonic()
