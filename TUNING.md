@@ -1,478 +1,365 @@
-# PassGAN User-Oriented Tuning Guide
+# PassGAN 3.0 Tuning Guide (Keras 3 / TensorFlow 2.22.1+ Byte-Transformer)
 
-This guide explains how to get the best **speed, stability, and password quality** out of PassGAN on your hardware—whether you have a single GPU, multiple GPUs, a high-core CPU, combined CPU+GPU, or several computers on a LAN—without modifying the model definition (`models.py`).
+This guide covers how to maximize **training speed, multi-GPU scaling, memory efficiency, and guess-number recall** for the PassGAN 3.0 **Byte-Level Decoder-Only Transformer** (`transformer_train.py` and `transformer_sample.py`) on Python **3.11–3.14**.
 
-## 1. Quick Start: Inspect Your Hardware
+> **Faster, better, and more effective than WGAN-GP:** PassGAN 3.0 replaces the fragile 11× critic/generator double-backprop loop with a single causal cross-entropy step, scales cleanly with `bf16` + Flash Attention + XLA + `MirroredStrategy`, and delivers exact `log P(password)` ordering. For the included model trained on the **710M-line AntiPublic wordlist (max length 12 chars)**, see **`antipublic12c_tf_small`**.
 
-Before tuning, check what PassGAN sees on your machine (CPUs, available RAM, GPUs, and total/free VRAM via `nvidia-smi`):
+---
 
-```bash
-python3 -c "import compute; print(compute.detect_hardware())"
-```
+## 1. Check Your Runtime First
 
-## 2. Fast Training Optimizations (Why Training Used to Take 10+ Hours)
-
-On a small model/dictionary, most wall time was spent on **overhead**, not math:
-
-- **GPU parameter server (`ps_device="/GPU:0"`, automatic)**: Keeps model weights and Adam slots in VRAM instead of bouncing them across PCIe to `/CPU:0` in `--device multi-gpu` and `--device all` modes (previously the biggest hidden bottleneck!).
-- **Zero-copy GPU-resident dataset (automatic for `<= 256 MiB`)**: A 100k-line wordlist is only **~1 MiB** as `uint8`. On GPU runs, PassGAN stores it directly in a non-trainable GPU variable (replicated per GPU tower on multi-GPU, excluded from checkpoints!) and gathers random batches on-device with **zero `feed_dict` and zero PCIe transfers per step**. Opt out with `--no-resident-gpu`.
-- **TensorFloat-32 (TF32) & host-pinned DMA (automatic on GPU)**: Enables TF32 execution on Ampere/Ada+ GPUs (e.g., RTX 30xx/40xx) while keeping all weights/checkpoints pure `float32`, and sets `force_gpu_compatible=True` for faster host→device copies. Opt out of TF32 with `--no-tf32` if strict FP32 is required.
-- **Colocated backprop & fused gradient packing (automatic)**: Passes `colocate_gradients_with_ops=True` to WGAN-GP penalty and optimizer gradients so backward ops stay on each tower, and packs dense gradients into one contiguous flat buffer per tower before cross-device reduction (opt out with `--no-grad-packing`).
-- **Native GPU `NCW` Conv1D (automatic on GPU)**: Eliminates `2 × 44 = 88` unnecessary `tf.transpose` ops per critic step (forward + double-backprop) while keeping CPU towers safe on `NWC` and checkpoint shapes unchanged. Use `--no-fast-conv` only to debug.
-- **Live speed diagnostic**: Prints measured `ms/iter`, `iter/s`, and estimated remaining wall time right after warmup (and warns loudly if TensorFlow fell back to CPU-only!).
-- **Compiled `make_callable` + async critic steps (automatic)**: Eliminates per-step `feed_dict` hashing across ~2.2M calls and removes `critic_iters - 1` GPU→CPU scalar syncs per iteration.
-- **Background batch prefetching + super-batch slicing (automatic)**: Overlaps CPU/NumPy batch preparation with GPU execution using `PrefetchIterator` and contiguous `int32` super-batch slices (disable with `--no-prefetch`).
-- **XLA JIT (`--xla`)**: Optional compiler fusion that often accelerates small Conv1D WGAN-GP models on NVIDIA GPUs.
-- **Less frequent JSD/JPEG rendering (`--eval-every`, `--plot-every`, `--no-plots`)**: Defaulting to evaluating 10 sample batches + rendering 6 JPEGs every `100` iterations adds up to 2,000 blocking pauses over 200k iterations! Raising `--eval-every 1000 --plot-every 1000 --no-plots` (while keeping `log.pkl`!) removes massive idle time.
+Confirm TensorFlow `2.22.1+`, Keras `3.12.0+`, **NumPy `<2.6.0`** (avoids `tensorflow#131900`), and visible GPUs:
 
 ```bash
-# Fast small-model training on GPU (keeps exact model architecture & WGAN-GP defaults)
-python3 train.py \
-    -i data/train.txt -o output \
-    --device gpu --xla \
-    --eval-every 1000 --plot-every 1000 --no-plots \
-    --log-file logs/train_fast.log
+python3 -c "import tensorflow as tf, keras, numpy as np; print('TF', tf.__version__, 'Keras', keras.__version__, 'NumPy', np.__version__, 'GPUs', tf.config.list_physical_devices('GPU'))"
+nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv
 ```
 
-## 3. Automatic Batch Size (`--auto-batch-size`)
+---
 
-Pass `--auto-batch-size` to let PassGAN pick the **largest safe power-of-two batch size** based on your free GPU VRAM and available system RAM (leaving headroom for cuDNN workspaces, optimizer state, and OS page cache):
+## 2. The Biggest Speed Levers
+
+### A. Match `--max-password-bytes` to Your Dictionary
+Self-attention cost scales with `block_size²` (`block_size = max_password_bytes + 1`):
+
+| `--max-password-bytes` | `block_size` | Relative Attention Size vs `64` | Typical Use Case |
+| ---: | ---: | ---: | --- |
+| `10` | `11` | **~35× smaller** | RockYou-style 10-char sets |
+| `12` | `13` | **~25× smaller** | `antipublic12c` / 12-char corpora |
+| `16` | `17` | **~15× smaller** | General password policies |
+| `24`–`32` | `25`–`33` | **~4×–7× smaller** | Strong passwords & short passphrases |
+| `64` | `65` | `1×` (baseline) | Long passphrases & arbitrary UTF-8 strings |
+
+Lines exceeding `--max-password-bytes` are cleanly skipped unless you pass `--truncate`.
+
+### B. Pick the Right Preset
+
+| Preset | Exact Params | Best Hardware | Notes |
+| --- | ---: | --- | --- |
+| `tiny` | `467,328` | CPU / quick smoke test | Verifies pipeline in seconds |
+| `small` | `25,518,592` | 1× 8 GB GPU (e.g., RTX 4060) | High Tensor Core utilization with `bf16` |
+| `medium` | `85,503,744` | 2×–4× GPUs (`MirroredStrategy`) | Compute-bound sweet spot for multi-GPU scaling |
+| `large` | `202,138,624` | 4×–8× NVLink GPUs | Highest capacity for multi-billion-line corpora |
+
+### C. Understand Effective Batch Size
+
+In `transformer_train.py`, **`--batch-size` is per replica (per GPU)**:
+
+$$\text{effective\_batch} = \text{batch\_size} \times \text{num\_gpus} \times \text{grad\_accum\_steps}$$
+
+- Use larger `--batch-size` (`512`–`2048` on short `--max-password-bytes 12`) to saturate GPU SMs.
+- Use `--grad-accum-steps` to reach a larger effective batch (`2048`–`8192`) **without extra VRAM** and to hide PCIe/LAN sync latency across GPUs/nodes.
+
+### D. Precision, Flash Attention, and XLA
+
+- **`--precision auto` (default):** Selects `mixed_bfloat16` on Ampere/Ada/Hopper GPUs (compute capability ≥ 8.0, e.g., RTX 30xx/40xx/A100/H100), `mixed_float16` on older GPUs (Turing/Volta), and `float32` on CPU. Final `lm_head` logits always stay `float32` for stability.
+- **Flash Attention:** Enabled globally by default via `keras.config.enable_flash_attention()` (automatically used when precision/hardware/`dropout=0.0` qualify). Disable with `--no-flash-attention` only to debug.
+- **XLA JIT:** Enabled by default (`jit_compile=True`). Pass `--no-xla` only if you hit a compiler issue or want faster startup on tiny smoke tests.
+
+### E. Streaming Low-RAM Input, Host CPU Threads & Utilization Expectations
+
+`transformer_train.py` uses a **multi-threaded C++ `tf.data` pipeline** (`TextLineDataset` + vectorized `tf.io.decode_raw` byte encoding, zero Python GIL!) with a bounded shuffle buffer (`--shuffle-buffer`, default `131072` lines ≈ ~10–15 MiB RAM).
+
+Pass `--cpu-threads` and `--inter-op-threads` directly to dedicate a private `tf.data` thread pool across your cores while the GPU runs 100% of model compute:
 
 ```bash
-# Auto-tuned GPU sampling
-python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    --device gpu --auto-batch-size -n 10000000 -o gen_passwords.txt
-
-# Auto-tuned training (default stays 64 unless --auto-batch-size is passed)
-ipython3 train.py -i data/train.txt -o output \
-    --device gpu --auto-batch-size
+python3 transformer_train.py -i data/antipublic12c_shuf.txt -o antipublic12c_tf_small \
+    --preset small --max-password-bytes 12 --batch-size 2048 \
+    --strategy gpu --cpu-threads 20 --inter-op-threads 4 --precision bf16
 ```
 
-> **Note:** Default training parameters (`--batch-size 64`, `--seq-length 10`, `--layer-dim 128`, `--critic-iters 10`, `--lambda 10.0`, `--learning-rate 1e-4`) are intentionally unchanged so runs stay faithful to the PassGAN paper unless you explicitly override them or enable `--auto-batch-size`.
+**Why CPU and GPU are NOT both at 100%:**
+- This is **normal**: the GPU executes 100% of the Transformer math, while CPU threads only feed data. A healthy GPU-bound run shows **~90–100% GPU and ~5–30% CPU** (check with `nvidia-smi -l 1`). If CPU hits 100% while GPU drops, the input pipeline is starving the GPU.
+- **Current known pipeline limits (to keep in mind when tuning):**
+  1. Passing a **single file** uses 1 `TextLineDataset` reader thread (`num_parallel_reads = min(len(paths), cpu_threads)`), while CRLF stripping and batch encoding fan out across all `--cpu-threads`.
+  2. `regex_replace` and byte-length `filter` currently run per line before `.batch()`.
+  3. Keras `steps_per_execution` defaults to `1`, so very small batches (`256`–`512` on `block_size=13` in `bf16`) pay a Python callback round-trip every step—raising `--batch-size` (`1024`–`4096`) maximizes GPU utilization.
 
-## 3. Recommended Recipes by Hardware Setup
+### F. Always Pre-Shuffle Sorted Dictionaries (Avoid All-Number Collapse!)
 
-### A. Single GPU (Fastest for `sample.py`)
-
-For password generation, **GPU-only is faster than CPU+GPU** because per-batch synchronization forces the GPU to wait on the slower CPU tower.
+> **⚠️ Critical:** Large breach wordlists like `antipublic` are usually **ASCII-sorted** (symbols & digits `0–9` appear **millions of lines before** letters `a–z`). A streaming `--shuffle-buffer` (`131k`–`262k`) only mixes a sliding window, and `--resume` restarts `TextLineDataset` from **byte 0**—causing the model to train repeatedly on numbers and output **nearly all-digit passwords** even after 50k steps!
 
 ```bash
-python3 sample.py \
-    -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    --device gpu --no-gpu-memory-growth \
-    --auto-batch-size --flush-every 500 \
-    -n 100000000 -o gen_passwords.txt --log-file logs/sample.log
+# Inspect top vs bottom of your wordlist
+head -n 20 data/antipublic12c && echo "---" && tail -n 20 data/antipublic12c
+
+# Shuffle once on disk before training
+shuf data/antipublic12c -o data/antipublic12c_shuf.txt
 ```
 
-**Manual batch-size tuning:** Watch `nvidia-smi -l 1` in another terminal and double `--batch-size` (`1024 → 2048 → 4096 → 8192 → 16384`) until VRAM hits ~85–90% or `pw/s` plateaus. If you hit an OOM error, step back one power of two.
+### G. Tracking Convergence (`loss` and `bpb`)
 
-### B. Multi-GPU Workstation
+Every progress log prints cross-entropy `loss` (nats/byte) and **`bpb`** (bits per byte = `loss / ln(2)`):
+- Lower `bpb` means tighter probability modeling and higher hit rates during `--enumerate`.
+- Use `--learning-rate 3e-4` for `small`, `2e-4` for `medium`, `1e-4`–`1.5e-4` for `large`, and `3e-5`–`5e-5` for stage-2 fine-tuning (`--init-from`).
+- If `bpb` stops dropping on a small dataset (`< 500k` lines), add mild regularization (`--dropout 0.05` or `0.1`, `--weight-decay 0.05`).
 
-> **Single-GPU-First Recommendation:** For PassGAN's small 1D ResNet (`layer_dim=128`, `seq_length=10–12`), **single GPU (`--device gpu`) consistently beats `--device multi-gpu` in training speed** because cross-GPU PCIe synchronization dominates even with fused gradient packing, colocated gradients, and per-GPU dataset replication. Prefer `--device gpu` for single training runs; use `--device multi-gpu` only with large global batches (`512`–`1024+`) or NVLink, or run **parallel independent jobs** pinned with `CUDA_VISIBLE_DEVICES=0` and `CUDA_VISIBLE_DEVICES=1`.
+---
 
-Total `--batch-size` is split across active GPUs, so 2 GPUs generally support ~2× the single-GPU batch size:
+## 3. Inference Tuning (`transformer_sample.py`)
 
-```bash
-# Multi-GPU sampling
-python3 sample.py -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    --device multi-gpu --auto-batch-size -n 50000000 -o gen_passwords.txt
+| Mode | When to Use | Key Knobs |
+| --- | --- | --- |
+| **Ordered Enumeration** (`--enumerate`) | Best crack rate per guess (highest `log P` first) | `--beam-width 256–2048`, `-n` candidate count |
+| **Exact Scoring** (`--score-file`) | Rerank an existing wordlist / rule output by exact `log P` | `-b 512–2048` |
+| **Sampling** (default) | Fast, diverse large dumps (`10M+` candidates) | `--temperature`, `--top-k`, `--top-p`, `--prefix`, `--min-bytes`, `--seed` |
 
-# Multi-GPU training (test against --device gpu with your batch size to verify speedup)
-python3 train.py -i data/train.txt -o output \
-    --device multi-gpu --batch-size 1024 --xla \
-    --eval-every 1000 --plot-every 1000 --no-plots \
-    --gpu-memory-fraction 0.9
-```
+- `--temperature 0.0`: deterministic greedy decoding.
+- `--temperature 0.7–0.9 --top-p 0.95`: higher-probability realistic candidates.
+- `--temperature 1.0–1.2`: broader exploration for long tails.
+- `--prefix "Summer"`: generate targeted completions starting with a known prefix.
+- Output format: plain text for sampling; `<log_prob>\t<password>` (descending) for `--enumerate` and `--score-file`.
 
-### C. CPU-Only / Multi-CPU
+**Decoding & post-processing cheat sheet:**
 
-Split into logical CPU towers while avoiding thread oversubscription (`num_cpus × cpu_threads ≤ physical/logical cores`):
+| Goal | Recommended Flags | Post-Processing |
+| --- | --- | --- |
+| Best hits in first 500k–1M guesses | `--enumerate -n 500000 --beam-width 1024 --min-bytes 6` | `cut -f2 enum.tsv > enum.txt` |
+| Realistic 10M+ dictionary | `-n 10000000 -b 1024 --temperature 0.9 --top-p 0.95 --min-bytes 6` | `sort -u gen.txt > gen_unique.txt` |
+| Broad tail exploration | `-n 50000000 -b 2048 --temperature 1.05 --top-p 0.98` | Deduplicate against known leaks |
+| Rerank hashcat/rule candidates | `--score-file candidates.txt -b 1024` | `cut -f2 ranked.tsv > ranked.txt` |
+| Targeted prefix / policy | `--prefix "Company" --temperature 0.85 --top-k 40` | Combine with `--append` across prefixes |
 
-```bash
-# Example for an 8-core CPU
-python3 train.py -i data/train.txt -o output \
-    --device multi-cpu --num-cpus 4 --cpu-threads 2 --inter-op-threads 2 \
-    --batch-size 64
-```
+---
 
-### D. Combined CPU + GPU (`--device all`)
-
-In `--device all` mode, the default `--cpu-weight 0.25` gives the CPU only `20%` of each batch (`0.25 / (1.0 + 0.25)`).
-
-- **Balanced 1 GPU + 20-thread CPU (~90% cap):**
-  ```bash
-  python3 train.py -i data/train.txt -o output \
-      --device all --num-gpus 1 --num-cpus 1 \
-      --cpu-threads 20 --inter-op-threads 4 \
-      --gpu-weight 1.0 --cpu-weight 0.9 --gpu-memory-fraction 0.9 \
-      --batch-size 256
-  ```
-- **GPU flat out + complementary 20-thread CPU (recommended when GPU is much faster):**
-  ```bash
-  python3 train.py -i data/train.txt -o output \
-      --device all --num-cpus 1 \
-      --cpu-threads 20 --inter-op-threads 4 \
-      --gpu-weight 1.0 --cpu-weight 0.15 --no-gpu-memory-growth \
-      --batch-size 256
-  ```
-
-Watch the startup line `[compute] mode=all ...` and `Tower batch split: [...]`. If GPU utilization drops in `nvidia-smi` between steps, lower `--cpu-weight` (e.g. `0.15 → 0.1`) or switch to `--device gpu` / `multi-gpu`.
-
-## 4. Multi-Computer LAN Coordination Without Bottlenecks
-
-Use a **shared token** (`PASSGAN_LAN_TOKEN`) on a trusted LAN.
-
-### LAN Sampling (Adaptive Shards Prevent Stragglers)
-
-Add `--lan-adaptive-shards` on the coordinator so fast GPU workers automatically receive **larger shards** (up to 4×) and slow CPU workers receive **smaller shards** (down to 0.25×), preventing a slow machine from holding the last shard at the end of a job:
-
-```bash
-# Coordinator
-export PASSGAN_LAN_TOKEN="your-shared-secret"
-python3 sample.py \
-    -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    -o gen_passwords.txt -n 100000000 --device gpu --auto-batch-size \
-    --lan-coordinator --lan-host 0.0.0.0 --lan-port 8765 \
-    --lan-shard-size 65536 --lan-adaptive-shards \
-    --lan-lease-seconds 300 --log-file logs/lan_sample.log
-
-# Each LAN worker (CPU, GPU, multi-GPU, or CPU+GPU)
-export PASSGAN_LAN_TOKEN="your-shared-secret"
-python3 cluster.py worker \
-    --task sample --coordinator http://COORDINATOR_IP:8765 \
-    -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    --device gpu --auto-batch-size --log-file logs/worker.log
-```
-
-### LAN Training (Slower Links & Mixed Hardware)
-
-- Pass `--lan-compress` on slow Wi-Fi / 100 Mbps links to zlib-compress weight and gradient binary frames (leave off on fast 1 Gbps+ wired LAN for lower CPU overhead).
-- Workers do **not** need the raw wordlist file.
-- Use `--no-lan-include-local` on the coordinator if it is a weak control box.
-
-```bash
-# Coordinator
-export PASSGAN_LAN_TOKEN="your-shared-secret"
-python3 train.py \
-    -i data/train.txt -o output --storage auto \
-    --device gpu --auto-batch-size \
-    --lan-coordinator --lan-host 0.0.0.0 --lan-port 8765 \
-    --lan-min-workers 2 --lan-compress --log-file logs/lan_train.log
-
-# Each LAN worker
-export PASSGAN_LAN_TOKEN="your-shared-secret"
-python3 cluster.py worker \
-    --task train --coordinator http://COORDINATOR_IP:8765 \
-    --device all --log-file logs/train_worker.log
-```
-
-## 5. Saving & Resuming Long Runs (`run_params.txt`)
-
-Every `train.py` run automatically saves its effective execution parameters to **`<output-dir>/run_params.txt`**, alongside `training_state.json`, checkpoints, `log.pkl`, character maps, and `.cache/dataset.mmap`.
-
-```bash
-# Resume cleanly using saved run_params.txt and cached dataset (even if raw data moved)
-python3 train.py -o output --resume
-
-# Resume and extend target iterations (explicit CLI flags override run_params.txt)
-python3 train.py -o output --resume --iters 400000
-
-# Resume from a specific checkpoint
-python3 train.py -o output --resume-from output/checkpoints/checkpoint_50000.ckpt
-```
-
-Pressing `Ctrl+C` saves an emergency checkpoint, updates `training_state.json`, and flushes `log.pkl` so progress is preserved.
-
-## 6. Low-RAM Tuning for Multi-GB Dictionaries
-
-| Dataset Size | Recommended Options |
-| --- | --- |
-| `< 100 MiB` | `--storage auto` (uses compact `uint8` RAM array, ~10 bytes/password) |
-| `100 MiB – 5 GiB` | `--storage auto --jsd-sample-size 200000` |
-| `> 5 GiB` (e.g., Rocktastic) | `--storage disk --cache-dir /fast-ssd/passgan_cache --chunk-size 65536 --jsd-sample-size 100000` |
-
-Put `--cache-dir` on an **NVMe/SSD** rather than a spinning HDD or a small `/tmp` partition.
-
-## 7. Model Quality & WGAN-GP Convergence Tips
-
-Speed isn't everything—keep an eye on generation quality:
-
-- **Monitor JSD (`js1`–`js4`) and `disc_cost`** in the live console or `log.pkl`. Lower JSD means generated passwords better match the real character n-gram distribution.
-- **Large `--batch-size` caveat**: Very large training batches (e.g., `512+`) speed up iterations on big GPUs, but can smooth gradients too much and slow WGAN-GP convergence per epoch. Compare JSD curves against the default `--batch-size 64`.
-- **Keep `--seq-length` matched** between `data/clean.py`, `train.py`, and `sample.py`.
-- **Filter dirty inputs first** with `data/clean.py raw.txt data/train.txt --max-length 10` to avoid wasting vocabulary slots on rare control bytes.
-- **Do not over-tune `--learning-rate` or `--lambda`**: Start with defaults (`1e-4`, `10.0`, `--critic-iters 10`). Lower `--learning-rate` (e.g., `5e-5`) only if you see non-finite critic cost warnings.
-
-## 8. Quick Troubleshooting
+## 4. Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
-| `OOM` on GPU | Remove `--auto-batch-size` and halve `--batch-size`, or add `--gpu-memory-fraction 0.85` |
-| GPU waits at low % in `--device all` | Lower `--cpu-weight` (`0.15` → `0.1`) or use `--device gpu` / `multi-gpu` |
-| `sample.py` feels slow on GPU | Use `--device gpu` (not `all`) and raise `--batch-size` with `--flush-every 500` |
-| High RAM usage when loading wordlist | Pass `--storage disk --jsd-sample-size 100000` |
-| LAN worker finishes much slower than others | Enable `--lan-adaptive-shards` on sampling coordinator; check `--lan-compress` on Wi-Fi |
-| `multi-gpu` slower than `gpu` | Expected on small Conv1D models without NVLink. Use `--device gpu` (fastest), raise `--batch-size` (`512`–`1024+`), or run independent jobs per GPU via `CUDA_VISIBLE_DEVICES=0/1` |
-| Want strict FP32 or unpacked grad reduction | Pass `--no-tf32` (disables TF32 on Ampere/Ada+) or `--no-grad-packing` (disables fused flat-buffer gradient packing) |
-| Want to double-check what a run used | Open `<output-dir>/run_params.txt` or `<output-dir>/training_state.json` |
+| Generated passwords are nearly all numbers | Dictionary is likely ASCII-sorted (digits first) + `--resume` restarted at line 0. Run `shuf raw.txt -o shuf.txt` once and train/resume on the shuffled file; also verify with plain `--temperature 1.0` |
+| CPU stays low while GPU runs | Normal for GPU-bound training (~90–100% GPU, 5–30% CPU). If GPU % is also low, raise `--batch-size` (`1024`–`4096` on `block_size=13`) |
+| `AttributeError: 'builtin_function_or_method' object has no attribute '_tf_api_names'` on import | Pin NumPy below `2.6.0`: `pip install "numpy>=2.1.0,<2.6.0"` (`tensorflow#131900`) |
+| GPU OOM during training | Halve `--batch-size` and double `--grad-accum-steps` (keeps same effective batch); or shorten `--max-password-bytes` |
+| `NaN` / non-finite loss | Switch `--precision fp32` or `bf16` (if hardware supports it), lower `--learning-rate` by 2×, keep `--clipnorm 1.0` |
+| Pre-Ampere GPU slow or errors with `bf16` | Use `--precision auto` or `--precision fp16` |
+| Slow startup / XLA compile pause | Expected on step 1 (compiles fused graph). Use `--no-xla` only for quick debug runs |
+| `Sampling produced no valid UTF-8 candidates` | Model is untrained or `--temperature` is too high; train longer, lower `--temperature`, or pass `--allow-invalid-utf8` |
+| Resuming multi-GPU checkpoint on 1 GPU | Works cleanly: pass `--resume --strategy gpu` and lower `--batch-size` / raise `--grad-accum-steps` if VRAM is tighter |
+| `MultiWorkerMirroredStrategy` hangs | Verify `TF_CONFIG` host/port/index match on every worker and firewall allows the port |
 
-## 9. 20 Optimized & Commented Command-Line Examples
+---
 
-Every example below uses verified flags from `train.py`, `sample.py`, `cluster.py`, and `data/clean.py`, keeping `models.py` unchanged.
+## 5. 20 Optimized & Commented Command-Line Examples
 
-### 1. RTX 4060 (8 GB VRAM) — Fast Training on a 100k Wordlist
+Every flag below is verified against `transformer_train.py`, `transformer_sample.py`, and `data/clean.py`.
+
+### 1. RTX 4060 (8 GB) — AntiPublic 12-Char Optimal Training (Shuffled!)
 ```bash
-# 100k lines (~1 MiB as uint8) stays GPU-resident with zero PCIe copies per step.
-# --xla fuses small Conv1D ops; --eval-every 1000/--no-plots cuts blocking overhead.
-# 50k iters ≈ 320 epochs at batch 64 (resume later with --iters 100000 if JSD is still falling).
-python3 train.py \
-    -i data/train_100k.txt -o out_4060_100k \
-    --device gpu --no-gpu-memory-growth --xla \
-    --storage memory --batch-size 64 \
-    --eval-every 1000 --plot-every 1000 --no-plots \
-    --save-every 5000 --iters 50000 \
-    --log-file logs/train_4060_100k.log
+# Run `shuf data/antipublic12c -o data/antipublic12c_shuf.txt` once first!
+# block_size=13 (25x smaller attention vs 64); effective batch = 1024 * 1 * 2 = 2048.
+python3 transformer_train.py \
+    -i data/antipublic12c_shuf.txt -o antipublic12c_tf_small \
+    --preset small --max-password-bytes 12 \
+    --batch-size 1024 --grad-accum-steps 2 \
+    --steps 100000 --save-every 5000 \
+    --learning-rate 3e-4 --warmup-steps 1000 --weight-decay 0.01 \
+    --shuffle-buffer 262144 --strategy gpu --precision bf16 \
+    --cpu-threads 20 --inter-op-threads 4 \
+    --log-file logs/antipublic_small.log
 ```
 
-### 2. Mid-Range GPU (6–8 GB VRAM) — RockYou (~14M Lines, Paper Defaults)
+### 2. Multi-GPU Server (2×–4× GPUs) — `medium` (~85.5M Params) Training
 ```bash
-# Classic paper hyperparameters (batch 64, lr 1e-4, critic 10, lambda 10.0, 200k iters).
-# --storage auto uses compact uint8 RAM (~140 MiB) or switches to disk if RAM is tight.
-python3 train.py \
-    -i data/rockyou-train.txt -o out_rockyou \
-    --device gpu --no-gpu-memory-growth \
-    --storage auto --jsd-sample-size 200000 \
-    --batch-size 64 --iters 200000 --save-every 5000 \
-    --eval-every 1000 --plot-every 1000 --no-plots \
-    --log-file logs/train_rockyou.log
+# --batch-size is per GPU: on 2 GPUs, effective batch = 1024 * 2 * 2 = 4096.
+python3 transformer_train.py \
+    -i data/antipublic12c_shuf.txt -o antipublic12c_tf_med \
+    --preset medium --max-password-bytes 12 \
+    --batch-size 1024 --grad-accum-steps 2 \
+    --steps 100000 --save-every 5000 \
+    --learning-rate 2e-4 --warmup-steps 1000 --weight-decay 0.01 \
+    --shuffle-buffer 262144 --strategy mirrored --precision bf16 \
+    --cpu-threads 20 --inter-op-threads 4 \
+    --log-file logs/antipublic_med.log
 ```
 
-### 3. High-End GPU (24 GB VRAM, RTX 3090/4090) — Fast Large-Batch Training
+### 3. 4×–8× NVLink GPUs — `large` (~202M Params) Full-Scale Training
 ```bash
-# Uses larger batch (256) + XLA for high SM saturation while keeping VRAM healthy.
-# Compare js1-js4 in log.pkl against batch 64 to confirm convergence quality.
-python3 train.py \
-    -i data/rockyou-train.txt -o out_4090 \
-    --device gpu --no-gpu-memory-growth --xla \
-    --storage memory --batch-size 256 \
-    --eval-every 1000 --plot-every 1000 --no-plots \
-    --save-every 5000 --iters 100000 \
-    --log-file logs/train_4090.log
+# For billion-line corpora where large capacity pays off; grad accum smooths updates.
+python3 transformer_train.py \
+    -i data/mega_wordlist.txt -o out_tf_large \
+    --preset large --max-password-bytes 16 \
+    --batch-size 512 --grad-accum-steps 4 \
+    --steps 200000 --save-every 5000 \
+    --learning-rate 1.5e-4 --warmup-steps 2000 --weight-decay 0.01 \
+    --shuffle-buffer 524288 --strategy mirrored --precision bf16 \
+    --log-file logs/train_large.log
 ```
 
-### 4. Budget / Laptop GPU (4 GB VRAM) — Safe Low-VRAM Training
+### 4. Resume Interrupted Run on 1 Powerful GPU + 20 Multi-Threaded CPU Input Threads
 ```bash
-# Caps VRAM at 80% and avoids holding the dataset tensor in VRAM to prevent OOM.
-# Ideal when sharing a laptop GPU with a desktop compositor.
-python3 train.py \
-    -i data/train.txt -o out_laptop_gpu \
-    --device gpu --gpu-memory-fraction 0.8 --no-resident-gpu \
-    --batch-size 64 --iters 100000 --save-every 5000 \
-    --eval-every 1000 --plot-every 1000 --no-plots \
+# Reloads transformer_config.json, run_params.txt, and checkpoints/latest.keras automatically.
+# Parallel C++ tf.data uses 20 threads while GPU handles 100% of Transformer compute.
+python3 transformer_train.py \
+    -o antipublic12c_tf_med --resume \
+    --strategy gpu --cpu-threads 20 --inter-op-threads 4 \
+    --precision bf16 --steps 200000 \
+    --log-file logs/antipublic_resume.log
+```
+
+### 5. Resume from a Specific Historical Checkpoint
+```bash
+# Useful if a later checkpoint overfit or hit a spike in loss/bpb.
+python3 transformer_train.py \
+    -o antipublic12c_tf_small \
+    --resume-from antipublic12c_tf_small/checkpoints/model_50000.keras \
+    --learning-rate 1e-4 --steps 120000 \
+    --log-file logs/resume_50k.log
+```
+
+### 6. Fast Smoke Test on CPU (`tiny`, ~467k Params)
+```bash
+# Validates data path, checkpoints, and inference in seconds without a GPU.
+python3 transformer_train.py \
+    -i data/train.txt -o /tmp/tf_smoke \
+    --preset tiny --max-password-bytes 12 \
+    --batch-size 32 --steps 50 --save-every 25 \
+    --strategy cpu --precision fp32 --no-xla
+```
+
+### 7. Small Dictionary (100k Lines) — Regularized Against Overfitting
+```bash
+# Mild dropout + higher weight decay prevent memorizing a 100k wordlist.
+python3 transformer_train.py \
+    -i data/train_100k.txt -o out_100k_reg \
+    --preset small --max-password-bytes 12 --dropout 0.1 \
+    --batch-size 256 --steps 15000 --save-every 2500 \
+    --learning-rate 2e-4 --warmup-steps 500 --weight-decay 0.05 \
+    --strategy gpu --precision auto --log-file logs/train_100k.log
+```
+
+### 8. RockYou (10-Char Classic Length)
+```bash
+# Ultra-fast block_size=11 for 10-byte passwords (~35x smaller attention than 64).
+python3 transformer_train.py \
+    -i data/rockyou-train.txt -o out_rockyou10 \
+    --preset small --max-password-bytes 10 \
+    --batch-size 1024 --steps 80000 --save-every 5000 \
+    --learning-rate 3e-4 --warmup-steps 1000 \
+    --strategy gpu --precision auto --log-file logs/rockyou10.log
+```
+
+### 9. Long Passwords & Multi-Word Passphrases (Up to 32 UTF-8 Bytes)
+```bash
+# Lower batch-size + grad-accum keeps VRAM safe at longer sequence length.
+python3 transformer_train.py \
+    -i data/passphrases.txt -o out_phrases32 \
+    --preset small --max-password-bytes 32 \
+    --batch-size 256 --grad-accum-steps 4 \
+    --steps 100000 --save-every 5000 \
+    --learning-rate 3e-4 --warmup-steps 1000 \
+    --strategy auto --precision auto --log-file logs/phrases32.log
+```
+
+### 10. Pre-Ampere GPU (RTX 20xx / T4 / V100) — FP16 Mixed Precision
+```bash
+# Uses mixed_float16 instead of bf16; Flash Attention auto-selects when eligible.
+python3 transformer_train.py \
+    -i data/train.txt -o out_fp16 \
+    --preset small --max-password-bytes 12 \
+    --batch-size 512 --grad-accum-steps 2 \
+    --steps 80000 --save-every 5000 \
+    --strategy gpu --precision fp16 --log-file logs/train_fp16.log
+```
+
+### 11. Low-VRAM Laptop GPU (4 GB) — Tight Memory Footprint
+```bash
+# Small per-step batch + high grad accumulation = large effective batch in <4 GB VRAM.
+python3 transformer_train.py \
+    -i data/train.txt -o out_laptop \
+    --preset small --max-password-bytes 12 \
+    --batch-size 128 --grad-accum-steps 8 \
+    --steps 60000 --save-every 5000 \
+    --shuffle-buffer 65536 --strategy gpu --precision auto \
     --log-file logs/train_laptop.log
 ```
 
-### 5. Multi-GPU Server (2×–4× GPUs) — Large-Batch Training (Compare vs `--device gpu`)
+### 12. Two-Stage Transfer Learning — Mix Legacy PassGAN Samples + Real Data
 ```bash
-# Uses fused flat-buffer gradient packing, colocated backprop, TF32, and per-GPU dataset cache.
-# Note: on small models without NVLink, --device gpu is often faster—always benchmark ms/iter!
-# Pass --no-grad-packing or --no-tf32 only to debug numerical/placement issues.
-python3 train.py \
-    -i data/big_train.txt -o out_multigpu \
-    --device multi-gpu --no-gpu-memory-growth --xla \
-    --batch-size 1024 --storage auto \
-    --eval-every 1000 --plot-every 1000 --no-plots \
-    --save-every 5000 --iters 200000 \
-    --log-file logs/train_multigpu.log
+# Pre-streams synthetic PassGAN samples before real target passwords in one run.
+python3 transformer_train.py \
+    -i data/real_target.txt --pretrain-samples passgan_samples.txt \
+    -o out_distilled --preset small --max-password-bytes 12 \
+    --batch-size 1024 --steps 80000 --save-every 5000 \
+    --strategy gpu --precision auto --log-file logs/distill.log
 ```
 
-### 6. Multi-CPU Workstation (16 Cores, No GPU) — Balanced CPU Training
+### 13. Stage-2 Fine-Tuning from an Existing `.keras` Checkpoint
 ```bash
-# 4 logical CPU towers × 4 intra-op threads = 16 cores (avoids thread oversubscription).
-# Lower --iters first to benchmark measured ms/iter printed after iteration 6.
-python3 train.py \
-    -i data/train.txt -o out_multicpu \
-    --device multi-cpu --num-cpus 4 --cpu-threads 4 --inter-op-threads 4 \
-    --storage auto --batch-size 64 \
-    --eval-every 500 --plot-every 500 --no-plots \
-    --iters 50000 --save-every 5000 \
-    --log-file logs/train_multicpu.log
+# Lower learning rate adapts a broad AntiPublic model to a niche corporate/domain wordlist.
+python3 transformer_train.py \
+    -i data/target_domain.txt \
+    --init-from antipublic12c_tf_med/checkpoints/latest.keras \
+    -o out_finetuned --dropout 0.05 \
+    --batch-size 512 --grad-accum-steps 2 \
+    --steps 15000 --save-every 2500 \
+    --learning-rate 5e-5 --warmup-steps 200 --min-lr-ratio 0.05 \
+    --strategy gpu --precision bf16 --log-file logs/finetune.log
 ```
 
-### 7. Combined 1 GPU + 20-Thread CPU (~90% Balanced Share)
+### 14. Custom SwiGLU-Adjacent Architecture (`silu`, 6 Layers, 384 Dim)
 ```bash
-# Default --cpu-weight 0.25 gives CPU only 20% of each batch.
-# Raising --cpu-weight to 0.9 balances a strong 20-thread CPU alongside 1 GPU.
-python3 train.py \
-    -i data/train.txt -o out_gpu_cpu_90 \
-    --device all --num-gpus 1 --num-cpus 1 \
-    --cpu-threads 20 --inter-op-threads 4 \
-    --gpu-weight 1.0 --cpu-weight 0.9 --gpu-memory-fraction 0.9 \
-    --batch-size 256 --eval-every 1000 --plot-every 1000 --no-plots \
-    --log-file logs/train_all_90.log
+# Overrides preset fields for an ultra-fast ~10.8M-param middle ground between tiny and small.
+python3 transformer_train.py \
+    -i data/train.txt -o out_custom_silu \
+    --preset small --max-password-bytes 12 \
+    --n-layers 6 --d-model 384 --n-heads 6 --ff-dim 1536 --activation silu \
+    --batch-size 1024 --steps 80000 --save-every 5000 \
+    --strategy gpu --precision bf16 --log-file logs/custom_silu.log
 ```
 
-### 8. Fast GPU + Complementary 20-Thread CPU (No GPU Stall)
+### 15. Multi-Node LAN Training (`MultiWorkerMirroredStrategy`)
 ```bash
-# Keeps the GPU running flat out with full VRAM while CPU contributes a small 0.15 share.
-# Drop --cpu-weight to 0.1 or switch to --device gpu if nvidia-smi shows GPU dips.
-python3 train.py \
-    -i data/train.txt -o out_gpu_cpu_comp \
-    --device all --num-cpus 1 \
-    --cpu-threads 20 --inter-op-threads 4 \
-    --gpu-weight 1.0 --cpu-weight 0.15 --no-gpu-memory-growth \
-    --batch-size 256 --eval-every 1000 --plot-every 1000 --no-plots \
-    --log-file logs/train_all_comp.log
+# Run on each node with its matching task index; high grad-accum reduces Ethernet sync frequency.
+export TF_CONFIG='{"cluster":{"worker":["10.0.0.10:12345","10.0.0.11:12345"]},"task":{"type":"worker","index":0}}'
+python3 transformer_train.py \
+    -i data/mega_wordlist.txt -o out_lan_tf \
+    --preset medium --max-password-bytes 12 \
+    --batch-size 512 --grad-accum-steps 8 \
+    --steps 100000 --save-every 5000 \
+    --learning-rate 2e-4 --warmup-steps 1500 \
+    --strategy multi-worker --precision bf16 \
+    --log-file logs/lan_worker0.log
 ```
 
-### 9. Huge Dictionary (10+ GB / 1B Lines, e.g. Rocktastic) on 8–16 GB RAM
+### 16. Clean & Prepare Raw Wordlist Keeping Spaces (Passphrases)
 ```bash
-# Disk-backed memmap keeps Python RAM flat using sequential shuffled chunks (~640 KiB each).
-# Put --cache-dir on an NVMe/SSD (not a small /tmp or spinning HDD).
-python3 train.py \
-    -i /data/rocktastic_clean.txt -o out_rocktastic \
-    --storage disk --cache-dir /fast-ssd/passgan_cache \
-    --chunk-size 65536 --jsd-sample-size 100000 \
-    --device gpu --no-gpu-memory-growth --xla \
-    --batch-size 128 --eval-every 2000 --plot-every 2000 --no-plots \
-    --save-every 5000 --iters 200000 \
-    --log-file logs/train_rocktastic.log
+# Optional ASCII pre-filter; ByteTokenizer also accepts raw UTF-8 directly without cleaning.
+python3 data/clean.py raw_dump.txt data/passphrases_clean.txt \
+    --max-length 24 --allow-spaces --log-file logs/clean.log
 ```
 
-### 10. Longer Custom Passwords (12–16 Chars / Passphrases)
+### 17. High-Recall Ordered Beam Enumeration (Highest Probability First)
 ```bash
-# Step A: Clean wordlist keeping spaces up to 16 chars.
-python3 data/clean.py raw_phrases.txt data/phrases_16.txt \
-    --max-length 16 --allow-spaces --log-file logs/clean_16.log
-
-# Step B: Train with matching --seq-length 16 (uses more VRAM, so keep batch moderate or auto).
-python3 train.py \
-    -i data/phrases_16.txt -o out_len16 \
-    --seq-length 16 --device gpu --auto-batch-size --xla \
-    --eval-every 1000 --plot-every 1000 --no-plots \
-    --save-every 5000 --iters 150000 \
-    --log-file logs/train_len16.log
+# Outputs "<log_prob>\t<password>" ordered strictly by descending exact model probability.
+python3 transformer_sample.py \
+    -m antipublic12c_tf_med/checkpoints/latest.keras \
+    --enumerate -n 500000 --beam-width 1024 --min-bytes 6 \
+    -o enum_top500k.tsv --log-file logs/enum.log
 ```
 
-### 11. Legacy Non-UTF-8 Wordlist (Latin-1 Encoded Leak)
+### 18. Fast Large-Scale Diverse Sampling (10M Candidates, Reproducible)
 ```bash
-# Avoids replacement chars on raw Latin-1 leaks and caps vocabulary to keep uint8/compact tensors.
-python3 train.py \
-    -i data/legacy_leak.txt -o out_latin1 \
-    --encoding latin-1 --max-vocab-size 256 \
-    --device gpu --xla --storage auto \
-    --batch-size 64 --eval-every 1000 --plot-every 1000 --no-plots \
-    --log-file logs/train_latin1.log
+# Nucleus (top-p) sampling avoids low-probability junk while keeping strong diversity.
+python3 transformer_sample.py \
+    -m antipublic12c_tf_small/checkpoints/latest.keras \
+    -n 10000000 -b 1024 --temperature 0.95 --top-p 0.95 --min-bytes 6 --seed 42 \
+    -o gen_10m.txt --log-file logs/sample_10m.log
 ```
 
-### 12. Resume an Interrupted Run Automatically (`run_params.txt`)
+### 19. Targeted Prefix-Conditioned Generation (Append Mode)
 ```bash
-# Reloads all saved parameters from out_rockyou/run_params.txt and reuses .cache/dataset.mmap.
-# Works even if the original raw wordlist was moved or deleted!
-python3 train.py -o out_rockyou --resume --log-file logs/resume_rockyou.log
+# Generate candidates starting with a known company/seasonal prefix and append to an output file.
+python3 transformer_sample.py \
+    -m antipublic12c_tf_med/checkpoints/latest.keras \
+    -n 50000 -b 512 --prefix "Winter" --temperature 0.85 --top-k 40 --append \
+    -o targeted_candidates.txt --log-file logs/targeted.log
 ```
 
-### 13. Resume from a Specific Checkpoint & Extend Iterations
+### 20. Exact Log-Probability Scoring & Reranking of an Existing Wordlist
 ```bash
-# Explicit CLI flags override run_params.txt while preserving seq_length, layer_dim, lr, etc.
-# Useful when JSD is still dropping at 50k and you want to continue to 150k.
-python3 train.py \
-    -o out_4060_100k \
-    --resume-from out_4060_100k/checkpoints/checkpoint_50000.ckpt \
-    --iters 150000 --log-file logs/extend_100k.log
-```
-
-### 14. Pretrained RockYou (`pretrained`, 10 Chars) — Max-Speed Single-GPU Sampling
-```bash
-# GPU-only is faster than --device all for sample.py (avoids CPU tower sync).
-# --auto-batch-size picks the largest safe power-of-two batch for your free VRAM.
-python3 sample.py \
-    -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    --device gpu --no-gpu-memory-growth --auto-batch-size \
-    --flush-every 500 -n 10000000 -o gen_rockyou_10m.txt \
-    --log-file logs/sample_rockyou.log
-```
-
-### 15. Pretrained `commonu11` (11 Chars) — 10M Candidates
-```bash
-# Always pass --seq-length 11 to match commonu11's training sequence length.
-python3 sample.py \
-    -i commonu11 -c commonu11/checkpoints/checkpoint_195000.ckpt \
-    --seq-length 11 --device gpu --no-gpu-memory-growth \
-    --batch-size 8192 --flush-every 500 \
-    -n 10000000 -o gen_commonu11_10m.txt \
-    --log-file logs/sample_commonu11.log
-```
-
-### 16. Pretrained `csho10` (10 Chars) — 100M Candidates (Append + Bounded RAM)
-```bash
-# Smaller --flush-every (250) caps RAM buffer while writing 100M lines cleanly.
-# Pass --append only when intentionally adding to an existing candidate file.
-python3 sample.py \
-    -i csho10 -c csho10/checkpoints/checkpoint_150000.ckpt \
-    --device gpu --no-gpu-memory-growth \
-    --batch-size 4096 --flush-every 250 \
-    -n 100000000 -o gen_csho10_100m.txt \
-    --log-file logs/sample_csho10.log
-```
-
-### 17. Deterministic Reproducible Benchmark Sampling (CI / Scripts)
-```bash
-# Fixed --seed, plain uncolored output (--no-color), and live logfile for repeatable comparisons.
-python3 sample.py \
-    -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    --device gpu --batch-size 1024 --seed 42 \
-    -n 50000 -o bench_samples.txt \
-    --no-color --log-file logs/bench.log
-```
-
-### 18. Pre-Clean a Raw Multi-GB Wordlist Before Training
-```bash
-# Fast ASCII filtering strips non-printable control bytes, CRLF, and lines > 10 chars.
-# Refuses to overwrite the input file (including via symlinks) and prints kept/skipped counts.
-python3 data/clean.py \
-    /data/raw_dump.txt /data/clean_10.txt \
-    --max-length 10 --log-file logs/clean_dump.log
-```
-
-### 19. Multi-Computer LAN Sampling Cluster (Adaptive Shards)
-```bash
-# Coordinator: --lan-adaptive-shards scales shard sizes dynamically to each worker's pw/s speed,
-# preventing slow CPU nodes from holding a large straggler shard at the end.
-export PASSGAN_LAN_TOKEN="change-this-shared-secret"
-python3 sample.py \
-    -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    -o gen_lan_100m.txt -n 100000000 \
-    --device gpu --auto-batch-size \
-    --lan-coordinator --lan-host 0.0.0.0 --lan-port 8765 \
-    --lan-shard-size 65536 --lan-adaptive-shards --lan-lease-seconds 300 \
-    --log-file logs/lan_sample_coord.log
-
-# On each additional LAN computer (use --device gpu for GPU boxes, --device all for CPU+GPU):
-export PASSGAN_LAN_TOKEN="change-this-shared-secret"
-python3 cluster.py worker \
-    --task sample --coordinator http://192.168.1.10:8765 \
-    -i pretrained -c pretrained/checkpoints/195000.ckpt \
-    --device gpu --auto-batch-size \
-    --log-file logs/lan_sample_worker.log
-```
-
-### 20. Multi-Computer LAN Training Cluster (Compressed Links)
-```bash
-# Coordinator: holds authoritative model, dataset, JSD logs, and checkpoints.
-# --lan-compress zlib-compresses weight/gradient frames (helpful on Wi-Fi / 100 Mbps LAN).
-export PASSGAN_LAN_TOKEN="change-this-shared-secret"
-python3 train.py \
-    -i data/train.txt -o out_lan_train \
-    --storage auto --device gpu --no-gpu-memory-growth \
-    --batch-size 64 --eval-every 1000 --plot-every 1000 --no-plots \
-    --lan-coordinator --lan-host 0.0.0.0 --lan-port 8765 \
-    --lan-min-workers 2 --lan-compress \
-    --log-file logs/lan_train_coord.log
-
-# On each LAN worker (workers do NOT need the raw wordlist file):
-export PASSGAN_LAN_TOKEN="change-this-shared-secret"
-python3 cluster.py worker \
-    --task train --coordinator http://192.168.1.10:8765 \
-    --device gpu --log-file logs/lan_train_worker.log
+# Ranks rule/mask/wordlist candidates by exact log P(password) before running hash cracking.
+python3 transformer_sample.py \
+    -m antipublic12c_tf_med/checkpoints/latest.keras \
+    --score-file candidates.txt -b 1024 \
+    -o candidates_ranked.tsv --log-file logs/score.log
 ```
