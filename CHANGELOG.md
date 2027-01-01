@@ -19,7 +19,7 @@ Related docs (maintained together on every code change, along with test generati
 - **Tensor Core-aligned vocabulary (`--vocab-align`):** Added `align_vocab_size()` (`1`, `8`, `16`, `64`; default `8` in `transformer_train.py`: `259 → 264`). All sampling, scoring, and enumeration paths mask padded rows (`>= 256` except `EOS`, or `>= tokenizer.vocab_size` in NumPy) to `-inf`.
 - **Keras 3 multi-backend (`--backend {auto,tensorflow,jax}`):** Added `configure_keras_backend()` and `_active_keras_backend()` across `transformer_model.py`, `transformer_train.py`, and `transformer_sample.py`, keeping custom layers pure `keras.ops`, supporting JAX `keras.distribution.DataParallel`, and providing pure-Keras inference fallbacks.
 - **Weight-sharing KV-cache sampler (`transformer_sample.py`):** `_make_keras_kv_batch_sampler()` + shared `_sample_tokens_tf()` enabled by default on TensorFlow (`--no-kv-cache` to disable for benchmarking). Works on existing `.keras` checkpoints with zero retraining or format change.
-- **Execution batching (`--steps-per-execution`):** Added to `transformer_train.py` and `compile_transformer()` (defaults to `16` on GPU, `1` on CPU/`--low-memory`; auto-adjusted to divide `remaining_steps` and capped at `--save-every`).
+- **Execution batching (`--steps-per-execution`):** Added to `transformer_train.py` and `compile_transformer()` (defaults to `16` on single-GPU, `1` on CPU/`--low-memory`/multi-replica TF `MirroredStrategy`; auto-adjusted to divide `remaining_steps` and capped at `--save-every`, and defensively clamped to `1` under multi-replica TF strategies to avoid Keras `3.16.0`/TF `2.22.1`'s `multi_step_on_iterator` crash).
 - **Low-memory, streaming & stdio flags:**
   - `console.py`: optional `stream` parameter on `configure_from_args()`.
   - `transformer_model.py`: `iter_sampled_passwords()`, `iter_scored_passwords()`, chunked `enumerate_top_k()` with bounded `seen_completed`, `_is_oom_error()`, `_select_step_logits()`.
@@ -27,12 +27,14 @@ Related docs (maintained together on every code change, along with test generati
   - `transformer_train.py`: `--low-memory` (`batch=32`, `grad_accum=8`, `shuffle=8192`, `prefetch=1`, `keep_checkpoints=2`, caps threads, disables XLA, warns on GPUs), `--prefetch-buffer`, `--keep-checkpoints` + `_prune_old_checkpoints()` (persisted in `run_params.txt`), GPU hiding for `--strategy cpu`, `_log_training_resource_headroom()`, emergency OOM checkpoint save.
   - `sample.py`: `--low-memory` (`batch_size=16`, `flush_every=10`, `cpu_threads=min(4, cores)`, `inter_op_threads=2`).
 - **Distributed optimizer (`transformer_model.py`):** Registered `DistributedAdamW` (for `MirroredStrategy` / multi-replica `grad_accum_steps > 1`), plus `AutoShardPolicy.DATA` and multi-replica `jit_compile=False` handling in `transformer_train.py`.
-- **Workflow script:** Added `run_antipublic_100m_and_crackstation.sh` (`294` lines) — parallel 2-GPU 50M+50M AntiPublic 100M sampling (1-GPU/CPU fallback), CrackStation human-only download (with torrent fallback), `gzip -t`, decompress, `LC_ALL=C shuf`, auto 2-GPU/1-GPU/CPU training, `CPU_THREADS=30`, `GPU_POWER_PCT=85` advisory (`APPLY_GPU_POWER_LIMIT=0`), master tee log with `EXIT` trap, and `nvidia-smi` CSV telemetry (`LOG_GPU_STATS=1`).
+- **Workflow scripts:**
+  - Added `run_antipublic_100m_and_crackstation.sh` (`294` lines) — parallel 2-GPU 50M+50M AntiPublic 100M sampling (1-GPU/CPU fallback), CrackStation human-only download (with torrent fallback), `gzip -t`, decompress, `LC_ALL=C shuf`, auto 2-GPU/1-GPU/CPU training, `CPU_THREADS=30`, `GPU_POWER_PCT=85` advisory (`APPLY_GPU_POWER_LIMIT=0`), master tee log with `EXIT` trap, and `nvidia-smi` CSV telemetry (`LOG_GPU_STATS=1`).
+  - Added `train_crackstation_2x3060_mirrored_80pct.sh` — dedicated 2× RTX 3060 12 GB `MirroredStrategy` script for already-shuffled `data/crackstation.txt` (`mini`, `max_password_bytes=12`, `vocab_align=8` → `264`, `batch_size=2048`/GPU, `grad_accum=1`, `lr=4e-4`, `steps=100000`, `save_every=5000`, `keep_checkpoints=3`, `steps_per_execution=1`, auto-resume if `checkpoints/latest.keras` exists, direct conda `passgan3` binary, `CPU_THREADS=30`, `INTER_OP_THREADS=3`, guarded `80%` / `136 W` power limit at start, master tee log + `nvidia-smi` CSV telemetry).
 - **Documentation:**
   - Added `ARCHITECTURE.md` (with Mermaid pipeline diagrams, preset/runtime/testing contracts; also mirrored as a conversation artifact).
   - Separated `CHANGELOG.md` from `BUGFIXES.md` as part of the standing 5-doc + test-execution update group (`README.md`, `TUNING.md`, `ARCHITECTURE.md`, `BUGFIXES.md`, `CHANGELOG.md`).
   - Expanded `README.md` and `TUNING.md` to **34** commented CLI examples (low-resource sampling & powerful training, `2× RTX 3060 12 GB` + `38 CPU / 40 GB RAM` training/sampling/benchmarks, full-speed generation, GPU-vs-CPU guidance, 80%–90% power/thermal limits).
-- **Tests (`tests/test_transformer.py`):** Expanded from `14` → `22` tests (`111` total across 10 modules under `tests/`):
+- **Tests (`tests/test_transformer.py`):** Expanded from `14` → `23` tests (`112` total across 10 modules under `tests/`):
   - `test_streaming_step_logits_and_oom_backoff`
   - `test_sample_stdio_output_low_memory_and_external_sort`
   - `test_low_memory_training_sampling_and_checkpoint_retention`
@@ -41,6 +43,7 @@ Related docs (maintained together on every code change, along with test generati
   - `test_gpu_batch_scorer_async_writer_and_ascii_fast_path`
   - `test_mirrored_strategy_training_grad_accum_and_resume`
   - `test_kv_cache_parity_aligned_vocab_and_steps_per_exec`
+  - `test_crackstation_2x3060_script_syntax_and_cli_flags`
 
 ### Performance
 - **KV-cache autoregressive decoding (fused QKV, weight-sharing):** Cuts decode FLOPs by `~12.9×` (`max_password_bytes=12`), `~32.8×` (`32`), and `~64.7×` (`64`). Measured CPU speedup in `passgan3`:
@@ -60,6 +63,7 @@ Related docs (maintained together on every code change, along with test generati
 ### Changed
 - `configure_runtime(precision="auto")` now selects `mixed_float16` only on `SM 7.x` (Volta/Turing) and stays `float32` on `SM < 7.0` (Pascal/Maxwell) or unknown compute capability; logs honest `is_flash_attention_enabled()` status.
 - `transformer_train.py` defaults new runs to `--vocab-align 8` (`264`), `--steps-per-execution 16` on GPU (`1` on CPU/`--low-memory`), and `AutoShardPolicy.DATA`.
+- Hardened CrackStation shell scripts: `train_crackstation_2x3060_mirrored_80pct.sh` adds `STRICT_POWER_LIMIT=0` (default warns and continues if `sudo` fails; `=1` aborts), checks current `power.limit` before invoking `sudo -n` / interactive `/dev/tty` `sudo`, prefers the direct conda env `python` binary (preserving `Ctrl+C` emergency checkpoint saves), and passes `--preset`/`--max-password-bytes`/`--vocab-align` if `transformer_config.json` is absent on `--resume`. Both scripts guard `nvidia-smi` exit codes and `min_w > 0`/`max_w > 0` bounds.
 
 ### Fixed
 See **[BUGFIXES.md](BUGFIXES.md)** for full root-cause analyses of:
@@ -72,6 +76,8 @@ See **[BUGFIXES.md](BUGFIXES.md)** for full root-cause analyses of:
 7. Pre-Volta `precision="auto"` FP16 trap and misleading `flash_attention=True` log on TF backend.
 8. Empty-line `tf.strings.substr` `INVALID_ARGUMENT` and Keras 3 `steps_per_execution` overshoot.
 9. `README.md` `--clipnorm` wording, duplicate `### 5.` heading, and stale test count.
+10. CrackStation shell scripts: `nvidia-smi` `[N/A]` `0 W` clamp, error-line GPU count, `sudo` TTY handling, direct conda `python` resolution, and missing-config `--resume` guard.
+11. `MirroredStrategy` `steps_per_execution > 1` crash in Keras `3.16.0`/TF `2.22.1` `multi_step_on_iterator` (clamped to `1` in `transformer_train.py`, `compile_transformer()`, and `train_crackstation_2x3060_mirrored_80pct.sh`).
 
 ### Modified & Added Files (Since `v3.0.0`)
 
@@ -83,9 +89,10 @@ See **[BUGFIXES.md](BUGFIXES.md)** for full root-cause analyses of:
 | `sample.py` | `--low-memory` defaults. |
 | `console.py` | Optional `stream` argument in `configure_from_args`. |
 | `tflib/__init__.py` | `tf.name_scope(None)` preserving legacy root variable names. |
-| `tests/test_transformer.py` | Expanded `14` → `22` tests covering all post-`v3.0.0` features and bugfixes. |
+| `tests/test_transformer.py` | Expanded `14` → `23` tests covering all post-`v3.0.0` features, scripts, and bugfixes. |
 | `tests/test_autotune_and_params.py` | Stub checkpoint fallback when `pretrained/` binaries are absent. |
 | `run_antipublic_100m_and_crackstation.sh` | Automated 2-GPU 100M sampling + CrackStation workflow script (`294` lines). |
+| `train_crackstation_2x3060_mirrored_80pct.sh` | Dedicated 2× RTX 3060 `MirroredStrategy` script for already-shuffled `data/crackstation.txt` at 80% (`136 W`) GPU power with auto-resume. |
 | `ARCHITECTURE.md` | New architecture, Mermaid diagrams, and development guide (+ conversation artifact). |
 | `BUGFIXES.md` | Separated bugfixes-only log with root causes and test error history. |
 | `CHANGELOG.md` | New versioned changelog separated from `BUGFIXES.md`. |

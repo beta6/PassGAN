@@ -73,12 +73,38 @@ Related docs (maintained together on every code change, along with test generati
 - **Fix:** Corrected wording, heading numbering (`5`/`6`/`7`), and test counts.
 - **Files:** `README.md`.
 
+### 10. CrackStation Shell Scripts: `nvidia-smi` `[N/A]` `0 W` Clamp, Error-Line GPU Count, `sudo` TTY, Direct Conda Python & `--resume` Config Guard
+- **Symptom:**
+  1. When `nvidia-smi` reported `[N/A]` (or `0`) for `power.min_limit` / `power.max_limit`, `max_w=0` clamped `target_w` down to **`0 W`** (reproduced live: `MOCK_SMI -i 0 -pl 0`), causing `nvidia-smi -pl 0` to fail.
+  2. Counting GPUs with `nvidia-smi --query-gpu=name | grep -c .` counted error lines (e.g., `"NVIDIA-SMI has failed"`) as `1` GPU instead of `0`.
+  3. Calling `sudo` after `exec > >(tee ...)` risked swallowing/buffering password prompts and aborted the entire run on non-interactive `sudo` failure.
+  4. Falling back to `conda run --no-capture-output -n passgan3 python` bypassed direct `SIGINT` (`Ctrl+C`) delivery for emergency checkpoint saving.
+  5. Resuming when `checkpoints/latest.keras` existed without `transformer_config.json` could fall back to default `small` instead of `mini`/`max_bytes=12`/`vocab_align=8`.
+- **Fix:**
+  - Guarded `nvidia-smi` exit code directly (`awk 'NF {c++} END {print c+0}'` only on exit `0`) in both `train_crackstation_2x3060_mirrored_80pct.sh` and `run_antipublic_100m_and_crackstation.sh`.
+  - Guarded `min_w > 0` / `max_w > 0` / `target_w > 0` clamping, checked current `power.limit` to skip redundant `sudo` calls when already at `target_w`, tried `sudo -n` then interactive `sudo ... </dev/tty` when a TTY is attached, and warned/continued on `sudo` failure unless `STRICT_POWER_LIMIT=1`.
+  - Resolved the direct conda env `python` binary (`$CONDA_PREFIX/bin/python`, `~/miniconda3/envs/<env>/bin/python`, `~/anaconda3/envs/<env>/bin/python`, `conda info --base`) before falling back to `conda run`.
+  - Passed `--preset`, `--max-password-bytes`, and `--vocab-align` explicitly on `--resume` if `transformer_config.json` is missing.
+- **Files:** `train_crackstation_2x3060_mirrored_80pct.sh`, `run_antipublic_100m_and_crackstation.sh`, `tests/test_transformer.py` (`test_crackstation_2x3060_script_syntax_and_cli_flags`).
+
+### 11. `MirroredStrategy` Crash with `steps_per_execution > 1` (`multi_step_on_iterator`)
+- **Symptom:** Running `train_crackstation_2x3060_mirrored_80pct.sh` (or any multi-replica `MirroredStrategy` training run) with `steps_per_execution=16` crashed on step 1 with:
+  `InvalidArgumentError: You must feed a value for placeholder tensor 'while/body/_1/while/cond/then/.../while/cond/Placeholder_*' with dtype int32` inside `keras/src/backend/tensorflow/trainer.py:219` (`multi_step_on_iterator`).
+- **Root Cause:** Upstream Keras `3.16.0` + TF `2.22.1` bug when nesting `tf.distribute.MirroredStrategy` inside `multi_step_on_iterator`'s `tf.while_loop`/`tf.cond`. Reproduced even with constant learning rate, `weight_decay=0.0`, and `clipnorm=None` (on both `float32` and `mixed_bfloat16`, `grad_accum_steps=1` and `2`), whereas `OneDeviceStrategy` `steps_per_execution=4` and `MirroredStrategy` `steps_per_execution=1` both passed.
+- **Fix:**
+  - `transformer_train.py`: defaulted `steps_per_execution` to `1` when `num_replicas > 1` on non-JAX backends, and explicitly forced `steps_per_execution=1` with an info log when a caller passes `> 1`.
+  - `transformer_model.py` (`compile_transformer`): defensively clamped `steps_per_execution` to `1` (with warning) whenever `_needs_distributed_grad_accum(tf)` is true so direct library callers cannot hit the crash either.
+  - `train_crackstation_2x3060_mirrored_80pct.sh`: changed default `STEPS_PER_EXEC` from `16` to `1`.
+- **Files:** `transformer_model.py`, `transformer_train.py`, `train_crackstation_2x3060_mirrored_80pct.sh`, `tests/test_transformer.py` (`test_mirrored_strategy_training_grad_accum_and_resume`, `test_crackstation_2x3060_script_syntax_and_cli_flags`).
+
 ---
 
 ## Test Execution & Error Log (Latest Verified Runs)
 
 - **Environment:** `passgan3` (Python `3.14`, TensorFlow `2.22.1`, Keras `3.16.0`). CUDA unavailable (`cuInit: UNKNOWN ERROR (303)`), so multi-replica tests run on 2 logical CPU devices. `jax` is not installed (JAX paths are mock-verified).
-- **`tests.test_transformer` (22 tests):** **22/22 verified OK** (21/22 passed in the `218.289s` run; `test_kv_cache_parity_aligned_vocab_and_steps_per_exec` passed `1/1` in `55.034s` after the `steps_per_execution` divisor fix).
+- **Latest run (`TestMockedKeras3AndCLI` + `test_mirrored_strategy_training_grad_accum_and_resume`, 8 tests):** `Ran 8 tests in 133.195s — OK` (0 errors; confirms `steps_per_execution=16` clamps to `1` in `transformer_train.train()`, `compile_transformer(..., steps_per_execution=4)` clamps to `1` under `MirroredStrategy`, and both shell-script regression tests pass).
+- **`tests.test_transformer.TestMockedKeras3AndCLI` (7 tests, prior run):** `Ran 7 tests in 0.409s — OK` (includes expanded `test_crackstation_2x3060_script_syntax_and_cli_flags` validating `bash -n` on both scripts, executable mode, fresh/`--resume` CLI args, and mocked-`PATH` regressions for `[N/A]` limits → `136 W`, already-at-`136 W` skip, `nvidia-smi` failure → `0` GPUs, `sudo` failure warning vs `STRICT_POWER_LIMIT=1`, and missing-config `--resume`; initial test mock run caught `sudo_mock` not shifting `-n`, fixed and re-verified with 0 errors).
+- **`tests.test_transformer` (22 prior tests):** **22/22 verified OK** (21/22 passed in the `218.289s` run; `test_kv_cache_parity_aligned_vocab_and_steps_per_exec` passed `1/1` in `55.034s` after the `steps_per_execution` divisor fix). Now **23 tests** total (`112` across 10 modules under `tests/`).
   - Errors surfaced and fixed during test execution:
     - `AttributeError: module 'keras.backend' has no attribute 'Variable'` → fixed with `isinstance(var, keras.Variable)`.
     - `AttributeError: 'types.SimpleNamespace' object has no attribute 'strings'` → guarded `tf.strings.substr` lookup.
