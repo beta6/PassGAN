@@ -797,12 +797,26 @@ def train(args: argparse.Namespace) -> None:
 
     remaining_steps = args.steps - start_step
     req_spe = getattr(args, "steps_per_execution", None)
+    multi_replica_tf = selected_backend != "jax" and num_replicas > 1
     if req_spe is None:
         req_spe = (
             1
-            if (args.low_memory or args.strategy == "cpu" or runtime_info.get("num_gpus", 0) == 0)
+            if (
+                args.low_memory
+                or args.strategy == "cpu"
+                or runtime_info.get("num_gpus", 0) == 0
+                or multi_replica_tf
+            )
             else 16
         )
+    elif multi_replica_tf and int(req_spe) > 1:
+        console.info(
+            f"Forcing steps_per_execution=1 (requested {req_spe}) for "
+            f"{type(strategy).__name__} ({num_replicas} replicas) to avoid Keras 3.16/TF 2.22 "
+            "multi_step_on_iterator crash.",
+            component="compute",
+        )
+        req_spe = 1
     steps_per_execution = max(
         1, min(int(req_spe), int(args.save_every), max(1, int(remaining_steps)))
     )

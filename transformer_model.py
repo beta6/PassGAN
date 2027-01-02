@@ -1654,14 +1654,25 @@ def compile_transformer(
         except Exception:
             pass
 
+    effective_spe = int(steps_per_execution)
+    if backend_name == "tensorflow" and effective_spe > 1:
+        _k, tf = _import_keras_and_tf()
+        if _needs_distributed_grad_accum(tf):
+            console.warn(
+                f"Clamping steps_per_execution={effective_spe} to 1 under multi-replica "
+                "TensorFlow strategy to avoid Keras 3.16/TF 2.22 multi_step_on_iterator crash.",
+                component="compute",
+            )
+            effective_spe = 1
+
     loss = keras.losses.SparseCategoricalCrossentropy(from_logits=True)
     compile_kwargs: Dict[str, Any] = {
         "optimizer": optimizer,
         "loss": loss,
         "jit_compile": bool(jit_compile),
     }
-    if int(steps_per_execution) > 1:
-        compile_kwargs["steps_per_execution"] = int(steps_per_execution)
+    if effective_spe > 1:
+        compile_kwargs["steps_per_execution"] = effective_spe
     model.compile(**compile_kwargs)
     return model
 

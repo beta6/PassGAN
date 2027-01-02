@@ -1,5 +1,9 @@
-# Core runtime dependencies (Python 3.11+, tested on Python 3.13)
-# For CPU-only installs, you may substitute `tensorflow-cpu>=2.20.0,<3.0.0`.
-tensorflow[and-cuda]>=2.20.0,<3.0.0
-numpy>=2.1.0,<3.0.0
+# Core runtime dependencies (Python 3.11-3.14; TensorFlow 2.22+ adds Python 3.14 support)
+# For CPU-only installs, substitute `tensorflow-cpu>=2.22.1,<3.0.0`.
+# For CUDA 13 systems, substitute `tensorflow-cuda13>=2.22.1,<3.0.0`.
+# Note: tensorboard is no longer bundled in TF 2.22+; install `tensorboard` separately if needed.
+tensorflow[and-cuda]>=2.22.1,<3.0.0
+keras>=3.12.0,<4.0.0
+# Pin numpy<2.6.0: NumPy 2.6.0 breaks TF 2.22.x import (_tf_api_names AttributeError, tensorflow#131900).
+numpy>=2.1.0,<2.6.0
 matplotlib>=3.9.0,<4.0.0

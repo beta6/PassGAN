@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any, Mapping, MutableMapping
 
 _params: MutableMapping[str, Any] = {}
@@ -27,7 +28,10 @@ def param(name: str, *args: Any, **kwargs: Any) -> Any:
         tf = _get_tf()
         kwargs = dict(kwargs)
         kwargs["name"] = name
-        variable = tf.Variable(*args, **kwargs)
+        name_scope_fn = getattr(tf, "name_scope", None)
+        scope_ctx = name_scope_fn(None) if callable(name_scope_fn) else contextlib.nullcontext()
+        with scope_ctx:
+            variable = tf.Variable(*args, **kwargs)
         variable.param = True
         _params[name] = variable
 

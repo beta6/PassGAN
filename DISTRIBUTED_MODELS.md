@@ -59,11 +59,14 @@ PassGAN's existing architecture ([models.py](file:///home/user/projects/PassGAN/
 | **Transfer from PassGAN** | Black-box distillation from fast GPU-only `sample.py` (or soft-logit KL from `Generator`) | Zero checkpoint conversion risk; fine-tune afterward on your real dictionary |
 
 ```bash
-# Latest stable TensorFlow (note: tensorboard is now installed separately if wanted)
-pip install --upgrade "tensorflow==2.22.1"
+# Latest stable TensorFlow + Keras 3 (pin numpy<2.6.0 due to tensorflow#131900;
+# tensorboard is now installed separately if wanted)
+pip install --upgrade "tensorflow[and-cuda]>=2.22.1,<3.0.0" "keras>=3.12.0,<4.0.0" "numpy>=2.1.0,<2.6.0"
 # Optional: KerasHub for pretrained Transformer backbones
 pip install --upgrade keras-hub
 ```
+
+**Status:** Implemented as PassGAN 3.0 in standalone native TF2/Keras 3 modules leaving legacy [models.py](file:///home/user/projects/PassGAN/models.py) untouched: [transformer_model.py](file:///home/user/projects/PassGAN/transformer_model.py), [transformer_train.py](file:///home/user/projects/PassGAN/transformer_train.py), [transformer_sample.py](file:///home/user/projects/PassGAN/transformer_sample.py), and [tests/test_transformer.py](file:///home/user/projects/PassGAN/tests/test_transformer.py). Exact preset sizes: `tiny` (`467,328`), `small` (`25,518,592`), `medium` (`85,503,744`), `large` (`202,138,624`). Full CLI docs and 20 tuned command examples are now in [README.md](file:///home/user/projects/PassGAN/README.md) and [TUNING.md](file:///home/user/projects/PassGAN/TUNING.md).
 
 **TensorFlow pretrained-model caveat:** Newer Hugging Face checkpoints (`SmolLM2`, `Qwen2.5`, `Llama-3.2`) are mostly PyTorch/safetensors-first. If you want off-the-shelf Keras/TF pretrained weights, prefer **`keras-hub`** (or legacy TF `ByT5` checkpoints where compatible). For maximum reliability on **TensorFlow `2.22.1`**, a pure Keras 3 / `tf.keras` Byte-Transformer warm-started via PassGAN distillation is the lowest-risk path.
 

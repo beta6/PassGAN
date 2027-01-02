@@ -315,12 +315,16 @@ def add_log_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def configure_from_args(args: argparse.Namespace) -> ConsoleLogger:
+def configure_from_args(
+    args: argparse.Namespace,
+    stream: Optional[TextIO] = None,
+) -> ConsoleLogger:
     """Configure the global logger using flags registered by ``add_log_args``."""
     return configure(
         log_file=getattr(args, "log_file", None),
         no_color=getattr(args, "no_color", False),
         verbose=getattr(args, "verbose", False),
+        stream=stream,
     )
 
 

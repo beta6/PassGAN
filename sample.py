@@ -65,9 +65,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--batch-size",
         "-b",
         type=int,
-        default=64,
+        default=None,
         dest="batch_size",
-        help="Batch size per generation step (default: 64; use --auto-batch-size to tune to hardware).",
+        help="Batch size per generation step (default: 64; 16 with --low-memory; use --auto-batch-size to tune to hardware).",
     )
     parser.add_argument(
         "--auto-batch-size",
@@ -94,9 +94,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--flush-every",
         type=int,
-        default=1000,
+        default=None,
         dest="flush_every",
-        help="Write buffered samples to disk every N batches (default: 1000).",
+        help="Write buffered samples to disk every N batches (default: 1000; 10 with --low-memory).",
+    )
+    parser.add_argument(
+        "--low-memory",
+        action="store_true",
+        dest="low_memory",
+        help="Conservative defaults for low-resource hosts (batch_size=16, flush_every=10, capped CPU threads).",
     )
     parser.add_argument(
         "--seed",
@@ -110,6 +116,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     console.add_log_args(parser)
 
     args = parser.parse_args(argv)
+
+    if args.low_memory:
+        if args.batch_size is None:
+            args.batch_size = 16
+        if args.flush_every is None:
+            args.flush_every = 10
+        if getattr(args, "cpu_threads", None) is None:
+            args.cpu_threads = min(4, os.cpu_count() or 1)
+        if getattr(args, "inter_op_threads", None) is None:
+            args.inter_op_threads = 2
+    else:
+        if args.batch_size is None:
+            args.batch_size = 64
+        if args.flush_every is None:
+            args.flush_every = 1000
 
     if args.num_samples <= 0:
         parser.error("--num-samples must be a positive integer.")
