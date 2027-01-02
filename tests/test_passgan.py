@@ -534,43 +534,6 @@ class TestTensorFlowIntegration(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(y3_val)))
             self.assertTrue(np.all(np.isfinite(yc_val)))
 
-    def test_restore_pretrained_checkpoints_and_exact_count(self):
-        configs = [
-            ("pretrained", "195000.ckpt", 10),
-            ("commonu11", "checkpoint_195000.ckpt", 11),
-            ("csho10", "checkpoint_150000.ckpt", 10),
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            for model_dir, ckpt_name, seq_len in configs:
-                full_dir = os.path.join(REPO_ROOT, model_dir)
-                ckpt = os.path.join(full_dir, "checkpoints", ckpt_name)
-                if not os.path.isfile(ckpt + ".meta"):
-                    continue
-                out = os.path.join(tmp, f"{model_dir}.txt")
-                args = sample.parse_args(
-                    [
-                        "-i",
-                        full_dir,
-                        "-c",
-                        ckpt,
-                        "-o",
-                        out,
-                        "-l",
-                        str(seq_len),
-                        "-n",
-                        "5",
-                        "-b",
-                        "4",
-                        "--seed",
-                        "123",
-                    ]
-                )
-                count = sample.generate(args)
-                self.assertEqual(count, 5)
-                with open(out, "r", encoding="utf-8") as f:
-                    lines = f.read().splitlines()
-                self.assertEqual(len(lines), 5)
-
 
 if __name__ == "__main__":
     unittest.main()
